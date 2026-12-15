@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
 <title>Caja Mágica pit layouts · FGC 2027</title>
-<link rel="stylesheet" href="style.css?v=202612150358">
+<link rel="stylesheet" href="style.css?v=202612150457">
 </head>
 <body>
 <header class="top">
@@ -19,20 +19,25 @@
 </header>
 
 <aside class="side" id="side">
-  <section class="list">
-    <h2>Layouts</h2>
-    <ol id="layoutList"></ol>
-  </section>
+  <section class="list" id="listSection"></section>
   <section class="detail" id="detail"></section>
 </aside>
 
 <main class="main">
   <div class="bar">
     <div class="tabs" role="tablist" id="levelTabs" aria-label="Levels"></div>
+    <div class="tools" id="tools" hidden>
+      <span class="brush" id="brush"></span>
+      <div class="seg" role="group" aria-label="Editing tool">
+        <button type="button" data-tool="room" aria-pressed="true" title="Click a room to assign it; click it again to remove it. Drag to move the plan.">Click rooms</button>
+        <button type="button" data-tool="rect" aria-pressed="false" title="Drag to draw an area; click an area to remove it. Two fingers or the arrow keys move the plan.">Draw rectangles</button>
+      </div>
+      <button type="button" id="undo" class="plain" title="Undo (Ctrl or Cmd + Z)">Undo</button>
+    </div>
     <div class="layers" id="layers">
       <label><input type="checkbox" data-layer="zones" checked> Areas</label>
       <label><input type="checkbox" data-layer="kc" checked> Kept clear</label>
-      <label><input type="checkbox" data-layer="labels" checked> Aisle widths</label>
+      <label><input type="checkbox" data-layer="labels" checked> Labels</label>
       <label><input type="checkbox" data-layer="numbers" checked> Pit numbers</label>
     </div>
   </div>
@@ -45,11 +50,15 @@
     </div>
     <div class="scalebar" id="scalebar"><i></i><span></span></div>
     <div class="tip" id="tip" hidden></div>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
   </div>
 </main>
+<input type="file" id="importFile" accept=".json,application/json" hidden>
 
-<script src="data/levels.js?v=202612150358"></script>
-<script src="data/layouts.js?v=202612150358"></script>
-<script src="app.js?v=202612150358"></script>
+<script src="data/levels.js?v=202612150457"></script>
+<script src="data/layouts.js?v=202612150457"></script>
+<script src="data/rooms.js?v=202612150457"></script>
+<script src="fitter.js?v=202612150457"></script>
+<script src="app.js?v=202612150457"></script>
 </body>
 </html>
