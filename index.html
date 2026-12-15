@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>Caja Mágica pit layouts · FGC 2027</title>
+<link rel="stylesheet" href="style.css?v=202612150314">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <b>Caja Mágica pit layouts</b>
+    <span>FIRST Global Challenge 2027 · Madrid · working drawings, not venue-approved</span>
+  </div>
+  <label class="picker">Layout
+    <select id="layoutSelect" aria-label="Choose a layout"></select>
+  </label>
+</header>
+
+<aside class="side" id="side">
+  <section class="list">
+    <h2>Layouts</h2>
+    <ol id="layoutList"></ol>
+  </section>
+  <section class="detail" id="detail"></section>
+</aside>
+
+<main class="main">
+  <div class="bar">
+    <div class="tabs" role="tablist" id="levelTabs" aria-label="Levels"></div>
+    <div class="layers" id="layers">
+      <label><input type="checkbox" data-layer="zones" checked> Areas</label>
+      <label><input type="checkbox" data-layer="kc" checked> Kept clear</label>
+      <label><input type="checkbox" data-layer="labels" checked> Aisle widths</label>
+      <label><input type="checkbox" data-layer="numbers" checked> Pit numbers</label>
+    </div>
+  </div>
+  <div class="stage" id="stage">
+    <svg id="plan" role="img" aria-label="Floor plan with pit layout" tabindex="0">
+      <g id="world">
+        <image id="planImg"/>
+        <g id="gZones" class="l-zones"></g>
+        <g id="gKc" class="l-kc"></g>
+        <g id="gPits"></g>
+        <g id="gLabels" class="l-labels"></g>
+      </g>
+    </svg>
+    <div class="overlays" id="overlays"></div>
+    <div class="note" id="levelNote" hidden></div>
+    <div class="loading" id="loading">Loading plan…</div>
+    <div class="zoom">
+      <button type="button" id="zoomIn" aria-label="Zoom in">+</button>
+      <button type="button" id="zoomOut" aria-label="Zoom out">−</button>
+      <button type="button" id="zoomFit" aria-label="Fit plan to view">Fit</button>
+    </div>
+    <div class="scalebar" id="scalebar"><i></i><span></span></div>
+    <div class="tip" id="tip" hidden></div>
+  </div>
+</main>
+
+<script src="data/levels.js?v=202612150314"></script>
+<script src="data/layouts.js?v=202612150314"></script>
+<script src="app.js?v=202612150314"></script>
+</body>
+</html>
