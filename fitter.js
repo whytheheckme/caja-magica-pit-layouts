@@ -652,7 +652,7 @@
     // a clicked room's outline stops short of its walls (rooms are traced on a 0.2 m grid): grow it up to
     // 0.4 m through floor that isn't wall, column or another shape
     const roomIds = new Set();
-    mine.forEach((gm, k) => { if (gm.poly) roomIds.add(k + 1); });
+    mine.forEach((gm, k) => { if (gm.poly && gm.room !== false) roomIds.add(k + 1); });   // not freehand areas
     if (roomIds.size) {
       let front = [];
       for (let k = 0; k < N; k++) if (roomIds.has(owner[k])) front.push(k);

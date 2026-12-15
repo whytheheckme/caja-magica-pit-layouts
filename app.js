@@ -54,11 +54,22 @@
     ["storage", "General storage", "#a1887f"],
     ["clear", "Keep clear", "#757575"],
   ];
+  // How an item goes on the plan: rooms clicked (open areas can still be drawn), areas drawn (rectangle or
+  // freehand pen), stands placed as markers, or competition fields placed as a 7 x 7 m box inside a
+  // 10 x 10 m safe space.
+  const KINDS = { select: "Rooms", draw: "Drawn area", point: "Stand", field: "Field" };
+  const KIND_TOOLS = { select: ["room", "rect", "pen"], draw: ["rect", "pen"], point: ["point"], field: ["field"] };
+  const DEFAULT_KIND = { pits: "select", field: "field", practice: "field", queue: "draw", inspect: "draw", pitadmin: "point",
+    parts: "select", checkin: "point", volunteer: "select", crates: "select", dining: "select", medical: "point",
+    judges: "select", media: "select", storage: "select", clear: "draw" };
+  const kindOf = (it) => (!it ? "select" : it.id === "pits" ? "select" : KINDS[it.kind] ? it.kind : DEFAULT_KIND[it.id] || "select");
+  const FIELD = 7, SAFE = 10, STAND = 2.5;   // m
   const FIT_DEFAULTS = { aisle: 2.7, pinch: 2.5, crossEvery: 8, doorClear: 5, pitW: 3, pitD: 3 };
   // rules 2 (Dec 2026): door clearances, aligned cross aisles every 8 pits, aisles must reach a door or open edge.
   // Drafts saved under the first rules (no cross aisles by default) are moved onto these.
   const RULES = 2;
   function migrate(d) {
+    for (const it of d.items || []) if (!KINDS[it.kind]) it.kind = kindOf(it);
     // settings added later (pit size) take their defaults
     for (const [k, v] of Object.entries(FIT_DEFAULTS)) if (d.fit && !Number.isFinite(+d.fit[k])) d.fit[k] = v;
     if (d.rules === RULES) return d;
@@ -75,7 +86,7 @@
     const now = new Date().toISOString();
     return {
       v: 1, id: uid("d"), name: name || "Untitled layout", created: now, updated: now, needed: 188, rules: RULES,
-      fit: { ...FIT_DEFAULTS }, items: DEFAULT_ITEMS.map(([id, nm, color]) => ({ id, name: nm, color })), shapes: [],
+      fit: { ...FIT_DEFAULTS }, items: DEFAULT_ITEMS.map(([id, nm, color]) => ({ id, name: nm, color, kind: DEFAULT_KIND[id] || "select" })), shapes: [],
     };
   }
   function cleanDraft(d) {
@@ -89,13 +100,18 @@
         id: String(i.id).slice(0, 40), name: String(i.name).slice(0, 80),
         color: /^#[0-9a-f]{6}$/i.test(i.color) ? i.color : "#777777", ...(i.hidden ? { hidden: true } : {}),
       }));
-      if (!out.items.some((i) => i.id === "pits")) out.items.unshift({ id: "pits", name: "Pits", color: "#1c4d99" });
+      d.items.forEach((i, n) => { const o = out.items.find((x) => x.id === String(i && i.id).slice(0, 40)); if (o) o.kind = kindOf({ id: o.id, kind: i.kind }); });
+      if (!out.items.some((i) => i.id === "pits")) out.items.unshift({ id: "pits", name: "Pits", color: "#1c4d99", kind: "select" });
     }
     const ids = new Set(out.items.map((i) => i.id));
-    out.shapes = (Array.isArray(d.shapes) ? d.shapes : []).filter((s) => s && ids.has(s.item) && levelById(s.level)
-      && (s.type === "room" || s.type === "rect") && [s.x, s.y].every(Number.isFinite)
-      && (s.type === "room" || (s.w > 0 && s.h > 0)))
-      .map((s) => ({ id: uid("s"), item: s.item, level: s.level, type: s.type, x: +s.x, y: +s.y,
+    const okShape = (s) => s && ids.has(s.item) && levelById(s.level) && (
+      s.type === "room" || s.type === "point" || s.type === "field" ? [s.x, s.y].map(Number).every(Number.isFinite)
+        : s.type === "rect" ? [s.x, s.y, s.w, s.h].map(Number).every(Number.isFinite) && +s.w > 0 && +s.h > 0
+          : s.type === "poly" ? Array.isArray(s.pts) && s.pts.length >= 6 && s.pts.length % 2 === 0 && s.pts.map(Number).every(Number.isFinite)
+            : false);
+    out.shapes = (Array.isArray(d.shapes) ? d.shapes : []).filter(okShape)
+      .map((s) => ({ id: uid("s"), item: s.item, level: s.level, type: s.type,
+        ...(s.type === "poly" ? { pts: s.pts.map(Number) } : { x: +s.x, y: +s.y }),
         ...(s.type === "rect" ? { w: +s.w, h: +s.h } : {}) }));
     return out;
   }
@@ -178,6 +194,31 @@
   const geomCache = new Map();
   function geom(s) {
     if (s.type === "rect") return { rect: [s.x, s.y, s.w, s.h], bb: [s.x, s.y, s.x + s.w, s.y + s.h], area: s.w * s.h, cx: s.x + s.w / 2, cy: s.y + s.h / 2 };
+    if (s.type === "point") {
+      const h = STAND / 2;
+      return { point: true, rect: [s.x - h, s.y - h, STAND, STAND], bb: [s.x - h, s.y - h, s.x + h, s.y + h], area: STAND * STAND, cx: s.x, cy: s.y };
+    }
+    if (s.type === "field") {
+      const o = SAFE / 2, i = FIELD / 2;
+      return { field: true, rect: [s.x - o, s.y - o, SAFE, SAFE], inner: [s.x - i, s.y - i, FIELD, FIELD],
+        bb: [s.x - o, s.y - o, s.x + o, s.y + o], area: FIELD * FIELD, cx: s.x, cy: s.y };
+    }
+    if (s.type === "poly") {
+      const key = "p:" + s.pts.join(",");
+      if (!geomCache.has(key)) {
+        const P = s.pts;
+        let a = 0, cx = 0, cy = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (let i = 0, j = P.length - 2; i < P.length; j = i, i += 2) {
+          const c = P[j] * P[i + 1] - P[i] * P[j + 1];
+          a += c; cx += (P[j] + P[i]) * c; cy += (P[j + 1] + P[i + 1]) * c;
+          x0 = Math.min(x0, P[i]); x1 = Math.max(x1, P[i]); y0 = Math.min(y0, P[i + 1]); y1 = Math.max(y1, P[i + 1]);
+        }
+        a /= 2;
+        geomCache.set(key, { poly: P, drawn: true, bb: [x0, y0, x1, y1], area: Math.abs(a),
+          cx: a ? cx / (6 * a) : (x0 + x1) / 2, cy: a ? cy / (6 * a) : (y0 + y1) / 2 });
+      }
+      return geomCache.get(key);
+    }
     const key = s.level + ":" + s.x + ":" + s.y;
     if (!geomCache.has(key)) {
       const r = roomAt(s.level, s.x, s.y);
@@ -185,15 +226,17 @@
     }
     return geomCache.get(key);
   }
+  const isMark = (s) => s.type === "point" || s.type === "field";
   function inGeom(g, x, y) {
     if (!g || x < g.bb[0] || x > g.bb[2] || y < g.bb[1] || y > g.bb[3]) return false;
     return g.rect ? true : inPoly(g.poly, x, y);
   }
   const itemOf = (d, id) => d.items.find((i) => i.id === id);
-  function shapeAt(d, lid, x, y) {
+  // the topmost area (marks = false) or stand or field (marks = true) under a point
+  function shapeAt(d, lid, x, y, marks) {
     for (let i = d.shapes.length - 1; i >= 0; i--) {
       const s = d.shapes[i], it = itemOf(d, s.item);
-      if (s.level === lid && it && !it.hidden && inGeom(geom(s), x, y)) return s;
+      if (s.level === lid && it && !it.hidden && isMark(s) === !!marks && inGeom(geom(s), x, y)) return s;
     }
     return null;
   }
@@ -221,7 +264,7 @@
     return maskCache[lid];
   }
   const fits = new Map();                // draft id -> { key, result }
-  const fitKey = (d) => JSON.stringify([d.shapes.map((s) => [s.item === "pits", s.level, s.type, s.x, s.y, s.w, s.h]), d.fit]);
+  const fitKey = (d) => JSON.stringify([d.shapes.map((s) => [s.item === "pits", s.level, s.type, s.x, s.y, s.w, s.h, s.pts]), d.fit]);
 
   // the clear zone in front of a door: its width plus 1 m each side (at least an aisle wide), as deep as
   // the doorClear setting on both sides of the wall, and at least 1 m past the door swing
@@ -279,7 +322,7 @@
       worker.postMessage({ id, job });
     });
   }
-  const shapeOf = (g) => (g.rect ? { rect: g.rect } : { poly: g.poly, bb: g.bb });
+  const shapeOf = (g) => (g.rect ? { rect: g.rect } : { poly: g.poly, bb: g.bb, room: !g.drawn });
 
   async function computeFit(d) {
     const res = { total: 0, byLevel: {}, openings: {}, parts: [], area: 0 };
@@ -293,7 +336,9 @@
         others: d.shapes.filter((s) => s.item !== "pits" && s.level === lv.id).map(geom).filter(Boolean).map(shapeOf),
         clear: measuredClear(lv.id).map((k) => k.rect),
         doors: doorZones(lv.id, d.fit).map((z) => ({ rect: z.rect, door: z.door })),
-        blocks: ((FIXED[lv.id] || {}).blocks || []).map((b) => b.rect),
+        // a field's 7 x 7 m box is solid; its safe space, like other items' areas, takes no pits
+        blocks: [...((FIXED[lv.id] || {}).blocks || []).map((b) => b.rect),
+          ...d.shapes.filter((s) => s.level === lv.id && s.type === "field").map((s) => geom(s).inner)],
       };
       const out = await fitJob(job);
       const pits = [];
@@ -454,20 +499,27 @@
 
   // ---------- editor sidebar ----------
   function itemStats(d, it) {
-    const mine = d.shapes.filter((s) => s.item === it.id);
-    const area = mine.reduce((a, s) => a + ((geom(s) || {}).area || 0), 0);
+    const mine = d.shapes.filter((s) => s.item === it.id), areas = mine.filter((s) => !isMark(s));
+    const area = areas.reduce((a, s) => a + ((geom(s) || {}).area || 0), 0);
     const lv = [...new Set(mine.map((s) => s.level))].map((l) => levelById(l)?.name.replace("Level ", "L")).join(", ");
-    return { n: mine.length, area, lv };
+    return { n: mine.length, areas: areas.length, area, stands: mine.filter((s) => s.type === "point").length,
+      fields: mine.filter((s) => s.type === "field").length, lv };
   }
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
   const EYE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>`;
   function itemRow(d, it) {
-    const st = itemStats(d, it), done = st.n > 0;
-    const meta = done ? `${st.n} area${st.n > 1 ? "s" : ""} · ${fmt(st.area)} m² · ${esc(st.lv)}` : "not assigned";
+    const st = itemStats(d, it), done = st.n > 0, kind = kindOf(it);
+    const bits = [st.areas ? `${plural(st.areas, "area")} · ${fmt(st.area)} m²` : "", st.stands ? plural(st.stands, "stand") : "",
+      st.fields ? plural(st.fields, "field") : ""].filter(Boolean);
+    const meta = done ? `${bits.join(" · ")} · ${esc(st.lv)}` : kind === "point" || kind === "field" ? "not placed" : "not assigned";
+    const kindCtl = it.id === "pits" || state.layout.readOnly ? `<span class="kind-t">${KINDS[kind]}</span>`
+      : `<select class="kind" aria-label="How ${esc(it.name)} goes on the plan">${Object.entries(KINDS).map(([k, v]) =>
+        `<option value="${k}"${k === kind ? " selected" : ""}>${v}</option>`).join("")}</select>`;
     return `<li class="item${it.id === state.active ? " active" : ""}${done ? " done" : ""}${it.hidden ? " off" : ""}" data-id="${esc(it.id)}" style="--c:${esc(it.color)}">
       <span class="chk" aria-label="${done ? "assigned" : "not assigned"}">${done ? "✓" : ""}</span>
       <label class="sw" title="Colour"><input type="color" value="${esc(it.color)}" aria-label="Colour for ${esc(it.name)}"></label>
       <span class="body"><input class="nm" value="${esc(it.name)}" aria-label="Item name" ${state.layout.readOnly ? "readonly" : ""}>
-        <span class="meta">${meta}</span></span>
+        <span class="meta">${kindCtl} · ${meta}</span></span>
       <button type="button" class="eye" aria-pressed="${!it.hidden}" title="${it.hidden ? "Show" : "Hide"} on the plan">${EYE}</button>
       ${it.id === "pits" || state.layout.readOnly ? "" : `<button type="button" class="del" title="Remove this item">×</button>`}
     </li>`;
@@ -488,7 +540,10 @@
       </div>
       <div class="figs" id="fitFigs"></div>
       <h2 class="items-h">Items <span id="itemsDone">${assigned} of ${d.items.length} assigned</span></h2>
-      ${ro ? "" : `<p class="meta hint">Pick an item, then click rooms on the plan or switch to Draw rectangles. Click an area again to remove it; click another item's area to move it to this one.</p>`}
+      ${ro ? "" : `<p class="meta hint">Pick an item, then use the tools above the plan. Each item goes on as rooms you click
+        (or areas you draw), drawn areas (a rectangle, or a freehand shape with the pen), stands placed with a click, or
+        fields: a ${FIELD} × ${FIELD} m box in a ${SAFE} × ${SAFE} m safe space. Change it under the item's name. Click an area,
+        stand or field again to remove it; click another item's area to move it to this one.</p>`}
       <ul class="items" id="items">${d.items.map((it) => itemRow(d, it)).join("")}</ul>
       ${ro ? "" : `<p><button type="button" class="btn plain" data-act="additem">Add item</button></p>`}
       <h2>Pit fitter <span class="fitting" id="fitStatus" hidden>fitting…</span></h2>
@@ -591,7 +646,7 @@
       const palette = ["#c2185b", "#0277bd", "#558b2f", "#ef6c00", "#4527a0", "#00838f", "#ad1457", "#827717"];
       const id = uid("i");
       state.active = id;
-      mutate((dd) => dd.items.push({ id, name: "New item", color: palette[dd.items.length % palette.length] }));
+      mutate((dd) => dd.items.push({ id, name: "New item", color: palette[dd.items.length % palette.length], kind: "select" }));
       const inp = detail.querySelector(`.item[data-id="${id}"] .nm`); if (inp) { inp.focus(); inp.select(); }
     } else if (act === "keep") {
       const copy = cleanDraft(d); copy.name = d.name;
@@ -603,7 +658,7 @@
     // switch the brush without re-rendering the list, so a name field being clicked keeps its focus
     state.active = id;
     detail.querySelectorAll(".item").forEach((x) => x.classList.toggle("active", x.dataset.id === id));
-    updateBrush();
+    renderTools();
   }
   detail.addEventListener("focusin", (e) => {
     const li = e.target.closest(".item");
@@ -616,6 +671,11 @@
     if (t.id === "edName") { const v = t.value.trim() || "Untitled layout"; mutate((dd) => { dd.name = v; }, { full: false }); document.title = `${v} · Caja Mágica pit layouts`; return; }
     if (li && t.matches(".nm")) { const v = t.value.trim() || "Untitled item"; mutate((dd) => { itemOf(dd, li.dataset.id).name = v; }, { full: false }); updateBrush(); return; }
     if (li && t.type === "color") { mutate((dd) => { itemOf(dd, li.dataset.id).color = t.value; }, { full: false }); updateBrush(); return; }
+    if (li && t.matches(".kind")) {
+      const id = li.dataset.id;
+      mutate((dd) => { itemOf(dd, id).kind = KINDS[t.value] ? t.value : "select"; }, { full: false });
+      setActive(id); renderTools(); return;
+    }
     if (t.dataset.fit) {
       const k = t.dataset.fit, v = +t.value;
       const zeroOK = k === "crossEvery" || k === "doorClear";
@@ -637,8 +697,14 @@
     const on = editable();
     $("#tools").hidden = !on;
     stage.classList.toggle("editing", on);
-    stage.classList.toggle("tool-rect", on && state.tool === "rect");
-    document.querySelectorAll("#tools [data-tool]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tool === state.tool)));
+    // the tools that suit the item being placed
+    const it = on ? itemOf(state.layout, state.active) : null, valid = KIND_TOOLS[kindOf(it)];
+    if (on && !valid.includes(state.tool)) state.tool = valid[0];
+    stage.classList.toggle("tool-rect", on && state.tool !== "room");
+    document.querySelectorAll("#tools [data-tool]").forEach((b) => {
+      b.hidden = on && !valid.includes(b.dataset.tool);
+      b.setAttribute("aria-pressed", String(b.dataset.tool === state.tool));
+    });
     updateBrush();
   }
   function updateBrush() {
@@ -662,14 +728,24 @@
   function pack(d) {
     const idx = new Map(d.items.map((it, i) => [it.id, i]));
     return { v: 1, r: RULES, n: d.name, nd: d.needed, f: [d.fit.aisle, d.fit.pinch, d.fit.crossEvery, d.fit.doorClear, d.fit.pitW, d.fit.pitD],
-      it: d.items.map((it) => [it.id, it.name, it.color]),
-      sh: d.shapes.map((s) => [idx.get(s.item), s.level, s.type === "rect" ? 1 : 0, +s.x.toFixed(2), +s.y.toFixed(2),
-        ...(s.type === "rect" ? [+s.w.toFixed(2), +s.h.toFixed(2)] : [])]) };
+      it: d.items.map((it) => [it.id, it.name, it.color, kindOf(it)]),
+      // shape: [item, level, type (0 room, 1 rectangle, 2 drawn shape, 3 stand, 4 field), coordinates]
+      sh: d.shapes.map((s) => {
+        const i = idx.get(s.item), r2 = (v) => +(+v).toFixed(2);
+        if (s.type === "rect") return [i, s.level, 1, r2(s.x), r2(s.y), r2(s.w), r2(s.h)];
+        if (s.type === "poly") return [i, s.level, 2, ...s.pts.map(r2)];
+        return [i, s.level, s.type === "point" ? 3 : s.type === "field" ? 4 : 0, r2(s.x), r2(s.y)];
+      }) };
   }
   function unpack(p) {
     return cleanDraft({ name: p.n, needed: p.nd, rules: p.r, fit: { aisle: p.f[0], pinch: p.f[1], crossEvery: p.f[2], doorClear: p.f[3], pitW: p.f[4], pitD: p.f[5] },
-      items: p.it.map(([id, name, color]) => ({ id, name, color })),
-      shapes: p.sh.map(([i, level, rect, x, y, w, h]) => ({ item: (p.it[i] || [])[0], level, type: rect ? "rect" : "room", x, y, w, h })) });
+      items: p.it.map(([id, name, color, kind]) => ({ id, name, color, kind })),
+      shapes: p.sh.map(([i, level, t, ...v]) => {
+        const item = (p.it[i] || [])[0];
+        if (t === 1) return { item, level, type: "rect", x: v[0], y: v[1], w: v[2], h: v[3] };
+        if (t === 2) return { item, level, type: "poly", pts: v };
+        return { item, level, type: t === 3 ? "point" : t === 4 ? "field" : "room", x: v[0], y: v[1] };
+      }) });
   }
   async function shareLink(d) {
     try {
@@ -773,16 +849,28 @@
       t.textContent = b.name;
     }
     if (draft) {
+      const nth = new Map();
+      for (const s of lay.shapes) if (s.type === "field") nth.set(s.id, (nth.get(s.item) || 0) + 1), nth.set(s.item, (nth.get(s.item) || 0) + 1);
       for (const s of d.shapes || []) {
         const it = itemOf(lay, s.item), gm = geom(s);
         if (!it || it.hidden || !gm) continue;
-        const g = svgEl("g", { class: "shp", "data-sid": s.id, style: `--c:${it.color}` }, p.gShapes);
-        if (gm.rect) svgEl("rect", { x: gm.rect[0], y: gm.rect[1], width: gm.rect[2], height: gm.rect[3] }, g);
+        const g = svgEl("g", { class: "shp" + (gm.point ? " pt" : gm.field ? " fld" : ""), "data-sid": s.id, style: `--c:${it.color}` }, p.gShapes);
+        let name = it.name, tip = `${it.name} · ${fmt(gm.area)} m²`;
+        if (gm.field) {
+          svgEl("rect", { class: "safe", x: gm.rect[0], y: gm.rect[1], width: SAFE, height: SAFE }, g);
+          svgEl("rect", { class: "box", x: gm.inner[0], y: gm.inner[1], width: FIELD, height: FIELD }, g);
+          if (nth.get(s.item) > 1) name += " " + nth.get(s.id);
+          tip = `${name} · ${FIELD} × ${FIELD} m, ${SAFE} × ${SAFE} m safe space`;
+        } else if (gm.point) {
+          svgEl("circle", { cx: gm.cx, cy: gm.cy, r: STAND / 2 }, g);
+          tip = `${it.name} · stand`;
+        } else if (gm.rect) svgEl("rect", { x: gm.rect[0], y: gm.rect[1], width: gm.rect[2], height: gm.rect[3] }, g);
         else svgEl("polygon", { points: gm.poly.join(" ") }, g);
-        svgEl("title", {}, g).textContent = `${it.name} · ${fmt(gm.area)} m²`;
+        svgEl("title", {}, g).textContent = tip;
         if (s.item !== "pits") {
-          const t = svgEl("text", { class: "slbl", x: gm.cx, y: gm.cy, "font-size": Math.max(0.8, Math.min(2.2, Math.sqrt(gm.area) / 6)) }, p.gLabels);
-          t.textContent = it.name;
+          const size = gm.point ? 0.9 : gm.field ? 1.1 : Math.max(0.8, Math.min(2.2, Math.sqrt(gm.area) / 6));
+          const t = svgEl("text", { class: "slbl", x: gm.cx, y: gm.point ? gm.cy + STAND / 2 + 0.8 : gm.cy, "font-size": size }, p.gLabels);
+          t.textContent = name;
         }
       }
     }
@@ -960,9 +1048,9 @@
       s.setPointerCapture(e.pointerId);
       ptrs.set(e.pointerId, [e.clientX, e.clientY]);
       moved = 0;
-      if (ptrs.size === 1 && editable() && state.tool === "rect") {
+      if (ptrs.size === 1 && editable() && (state.tool === "rect" || state.tool === "pen")) {
         const [lx, ly] = toLocal(p, ...loc(e));
-        drawing = { p, x0: snap(lx), y0: snap(ly), x1: snap(lx), y1: snap(ly) };
+        drawing = state.tool === "pen" ? { p, pen: true, pts: [lx, ly] } : { p, x0: snap(lx), y0: snap(ly), x1: snap(lx), y1: snap(ly) };
       }
       if (ptrs.size === 2) {
         drawing = null; clearHover(p);
@@ -977,7 +1065,10 @@
       moved += Math.abs(cur[0] - prev[0]) + Math.abs(cur[1] - prev[1]);
       if (drawing && drawing.p === p && ptrs.size === 1) {
         const [lx, ly] = toLocal(p, ...loc(e));
-        drawing.x1 = snap(lx); drawing.y1 = snap(ly);
+        if (drawing.pen) {
+          const P = drawing.pts, n = P.length;
+          if (Math.hypot(lx - P[n - 2], ly - P[n - 1]) >= 0.2) P.push(lx, ly);
+        } else { drawing.x1 = snap(lx); drawing.y1 = snap(ly); }
         showDrawing(p);
         return;
       }
@@ -996,6 +1087,11 @@
       if (!ptrs.delete(e.pointerId)) return;
       if (ptrs.size < 2) pinch = null;
       if (!ptrs.size) stage.classList.remove("dragging");
+      if (drawing && drawing.pen && drawing.p === p && e.type === "pointerup" && moved >= 5) {
+        const pts = simplify(drawing.pts, 0.15); drawing = null; clearHover(p);
+        if (pts.length >= 6 && polyArea(pts) >= 1) addPoly(p, pts); else toast("Too small: draw round an area of at least 1 m².");
+        return;
+      }
       if (drawing && drawing.p === p && e.type === "pointerup" && moved >= 5) {
         const dr = drawing; drawing = null; clearHover(p);
         const x = Math.min(dr.x0, dr.x1), y = Math.min(dr.y0, dr.y1), w = snap(Math.abs(dr.x1 - dr.x0)), h = snap(Math.abs(dr.y1 - dr.y0));
@@ -1042,6 +1138,18 @@
   function editClick(p, x, y) {
     const d = state.layout, it = activeItem(), lid = p.lv.id;
     if (!it) { toast("Pick an item in the list first."); return; }
+    if (state.tool === "point" || state.tool === "field") {
+      const mark = shapeAt(d, lid, x, y, true);
+      if (mark) {
+        const was = itemOf(d, mark.item);
+        if (mark.item === it.id) { mutate((dd) => { dd.shapes = dd.shapes.filter((s) => s.id !== mark.id); }, { full: false }); toast(`Removed from ${it.name}.`); }
+        else toast(`That's ${was ? was.name : "another item"}. Pick it in the list to move or remove it.`);
+        return;
+      }
+      mutate((dd) => dd.shapes.push({ id: uid("s"), item: it.id, level: lid, type: state.tool, x: snap(x), y: snap(y) }), { full: false });
+      hoverRoom(p, x, y);
+      return;
+    }
     const hit = shapeAt(d, lid, x, y);
     if (hit) {
       const was = itemOf(d, hit.item);
@@ -1049,12 +1157,41 @@
       else { mutate((dd) => { dd.shapes.find((s) => s.id === hit.id).item = it.id; }, { full: false }); toast(`Moved from ${was ? was.name : "another item"} to ${it.name}.`); }
       return;
     }
-    if (state.tool === "rect") { toast("Drag to draw an area, or switch to Click rooms."); return; }
+    if (state.tool === "rect" || state.tool === "pen") {
+      toast(state.tool === "pen" ? "Hold and draw round the area; let go to close it." : "Drag to draw an area.");
+      return;
+    }
     const r = roomAt(lid, x, y);
-    if (!r) { toast("No enclosed room here. Switch to Draw rectangles to mark an open area."); return; }
+    if (!r) { toast("No enclosed room here. Use Rectangle or Pen to mark an open area."); return; }
     mutate((dd) => dd.shapes.push({ id: uid("s"), item: it.id, level: lid, type: "room", x: r.cx, y: r.cy }), { full: false });
     hoverRoom(p, x, y);
   }
+  function addPoly(p, pts) {
+    const it = activeItem();
+    if (!it) { toast("Pick an item in the list first."); return; }
+    mutate((dd) => dd.shapes.push({ id: uid("s"), item: it.id, level: p.lv.id, type: "poly", pts: pts.map((v) => +v.toFixed(2)) }), { full: false });
+  }
+  // Douglas-Peucker: drop points within tol of the line through their neighbours
+  function simplify(pts, tol) {
+    const n = pts.length / 2;
+    if (n < 3) return pts.slice();
+    const keep = new Uint8Array(n); keep[0] = keep[n - 1] = 1;
+    const stack = [[0, n - 1]];
+    while (stack.length) {
+      const [a, b] = stack.pop();
+      const ax = pts[2 * a], ay = pts[2 * a + 1], bx = pts[2 * b], by = pts[2 * b + 1], L = Math.hypot(bx - ax, by - ay) || 1e-9;
+      let far = -1, fd = tol;
+      for (let i = a + 1; i < b; i++) {
+        const dd = Math.abs((bx - ax) * (ay - pts[2 * i + 1]) - (ax - pts[2 * i]) * (by - ay)) / L;
+        if (dd > fd) { fd = dd; far = i; }
+      }
+      if (far >= 0) { keep[far] = 1; stack.push([a, far], [far, b]); }
+    }
+    const out = [];
+    for (let i = 0; i < n; i++) if (keep[i]) out.push(pts[2 * i], pts[2 * i + 1]);
+    return out;
+  }
+  function polyArea(P) { let a = 0; for (let i = 0, j = P.length - 2; i < P.length; j = i, i += 2) a += P[j] * P[i + 1] - P[i] * P[j + 1]; return Math.abs(a / 2); }
   function addRect(p, x, y, w, h) {
     const it = activeItem();
     if (!it) { toast("Pick an item in the list first."); return; }
@@ -1064,10 +1201,19 @@
   function hoverRoom(p, x, y) {
     clearHover(p);
     const d = state.layout, it = activeItem();
+    const colour = it ? it.color : "#111";
+    if (state.tool === "point" || state.tool === "field") {
+      // the stand or field under the pointer, or where a new one would go
+      const m = shapeAt(d, p.lv.id, x, y, true), cx = m ? m.x : snap(x), cy = m ? m.y : snap(y), cls = m ? (m.item === state.active ? "rm" : "mv") : "add";
+      if ((m ? m.type : state.tool) === "field") {
+        svgEl("rect", { class: cls, x: cx - SAFE / 2, y: cy - SAFE / 2, width: SAFE, height: SAFE, style: `--c:${colour}` }, p.gHover);
+        svgEl("rect", { class: cls + " box", x: cx - FIELD / 2, y: cy - FIELD / 2, width: FIELD, height: FIELD, style: `--c:${colour}` }, p.gHover);
+      } else svgEl("circle", { class: cls, cx, cy, r: STAND / 2, style: `--c:${colour}` }, p.gHover);
+      return;
+    }
     const s = shapeAt(d, p.lv.id, x, y);
     const gm = s ? geom(s) : state.tool === "room" ? (() => { const r = roomAt(p.lv.id, x, y); return r && { poly: r.pts, area: r.area }; })() : null;
     if (!gm) return;
-    const colour = it ? it.color : "#111";
     const el = gm.rect ? svgEl("rect", { x: gm.rect[0], y: gm.rect[1], width: gm.rect[2], height: gm.rect[3] }, p.gHover)
       : svgEl("polygon", { points: gm.poly.join(" ") }, p.gHover);
     el.setAttribute("style", `--c:${colour}`);
@@ -1076,6 +1222,10 @@
   function showDrawing(p) {
     clearHover(p);
     const dr = drawing, it = activeItem();
+    if (dr.pen) {
+      svgEl("polygon", { class: "add", points: dr.pts.join(" "), style: `--c:${it ? it.color : "#111"}` }, p.gHover);
+      return;
+    }
     const x = Math.min(dr.x0, dr.x1), y = Math.min(dr.y0, dr.y1), w = Math.abs(dr.x1 - dr.x0), h = Math.abs(dr.y1 - dr.y0);
     svgEl("rect", { class: "add", x, y, width: w, height: h, style: `--c:${it ? it.color : "#111"}` }, p.gHover);
     const t = svgEl("text", { class: "dim", x: x + w / 2, y: y + h / 2, "font-size": Math.max(0.6, Math.min(w, h) / 6) }, p.gHover);

@@ -208,6 +208,13 @@ button:focus-visible, select:focus-visible, input:focus-visible, .panel svg:focu
 .stage.editing.dragging .panel svg { cursor: grabbing; }
 .stage.editing.tool-rect.dragging .panel svg { cursor: crosshair; }
 .shp rect, .shp polygon { fill: var(--c); fill-opacity: 0.32; stroke: var(--c); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.shp.pt circle { fill: var(--c); fill-opacity: 0.85; stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.shp.fld .safe { fill: var(--c); fill-opacity: 0.07; stroke: var(--c); stroke-width: 1.5; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; }
+.shp.fld .box { fill: var(--c); fill-opacity: 0.4; stroke: var(--c); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.hover circle { fill: var(--c); fill-opacity: 0.35; stroke: var(--c); stroke-width: 2.5; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; pointer-events: none; }
+.hover .box { stroke-dasharray: none; }
+.seg button[hidden] { display: none; }
+.item .kind { font: inherit; font-size: 11px; border: 0; background: transparent; padding: 0; color: var(--grey); cursor: pointer; }
 .slbl { fill: #111; font-weight: 700; text-anchor: middle; dominant-baseline: central; paint-order: stroke; stroke: #fff; stroke-width: 0.3px; stroke-linejoin: round; pointer-events: none; }
 .hover rect, .hover polygon { fill: var(--c); fill-opacity: 0.18; stroke: var(--c); stroke-width: 2.5; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; pointer-events: none; }
 .hover .rm { fill: #fff; fill-opacity: 0.45; stroke: var(--red); }
