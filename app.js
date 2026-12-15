@@ -1,4 +1,6 @@
 // Caja Mágica pit layout viewer. No build step: data comes from data/levels.js and data/layouts.js.
+// Layout data is in each level's own metres. Every level also has an offset (ox, oy) into one shared
+// frame (Level -2 metres), so the panels of "All levels" show the same spot of the building at one scale.
 (() => {
   "use strict";
   const CM = window.CM || {};
@@ -14,11 +16,9 @@
   };
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-  const svg = $("#plan"), stage = $("#stage"), img = $("#planImg");
-  const gZones = $("#gZones"), gKc = $("#gKc"), gPits = $("#gPits"), gLabels = $("#gLabels");
-  const overlays = $("#overlays"), tip = $("#tip"), note = $("#levelNote"), loading = $("#loading");
-
-  const state = { layout: null, level: null, view: { x: 0, y: 0, s: 1 }, captions: [] };
+  const stage = $("#stage"), panelsBox = $("#panels"), tip = $("#tip");
+  // view: centre (cx, cy) in the shared frame and scale s in px per metre, the same for every panel
+  const state = { layout: null, mode: "all", panels: [], box: [0, 0, 1, 1], view: { cx: 0, cy: 0, s: 1 }, touched: false };
 
   const pitsOn = (lay, lid) => ((lay.levels[lid] || {}).pits || []).length;
   const status = (lay) => {
@@ -26,6 +26,7 @@
     return d >= 0 ? { text: d === 0 ? "exactly enough" : `${d} spare`, cls: "st-ok" } : { text: `${-d} short`, cls: "st-short" };
   };
   const levelById = (id) => LEVELS.find((l) => l.id === id);
+  const offset = (lv) => [lv.ox || 0, lv.oy || 0];
 
   // ---------- layout list, picker and details ----------
   function renderList() {
@@ -46,9 +47,9 @@
     }
     ol.addEventListener("click", (e) => {
       const b = e.target.closest(".lay");
-      if (b) go(b.dataset.id, null);
+      if (b) go(b.dataset.id, state.mode);
     });
-    sel.addEventListener("change", () => go(sel.value, null));
+    sel.addEventListener("change", () => go(sel.value, state.mode));
   }
 
   function renderDetail() {
@@ -82,43 +83,27 @@
   function renderTabs() {
     const box = $("#levelTabs");
     box.innerHTML = "";
-    for (const lv of LEVELS) {
-      const n = pitsOn(state.layout, lv.id);
+    const tabs = [{ id: "all", name: "All levels", n: state.layout.total },
+      ...LEVELS.map((lv) => ({ id: lv.id, name: lv.name, n: pitsOn(state.layout, lv.id) }))];
+    for (const t of tabs) {
       const b = document.createElement("button");
-      b.type = "button"; b.setAttribute("role", "tab"); b.dataset.id = lv.id;
-      b.setAttribute("aria-selected", String(lv.id === state.level.id));
-      b.innerHTML = `${esc(lv.name)}<span class="ct">${n ? n + " pits" : "–"}</span>`;
-      b.addEventListener("click", () => go(state.layout.id, lv.id));
+      b.type = "button"; b.setAttribute("role", "tab"); b.dataset.id = t.id;
+      b.setAttribute("aria-selected", String(t.id === state.mode));
+      b.innerHTML = `${esc(t.name)}<span class="ct">${t.n ? t.n + " pits" : "–"}</span>`;
+      b.addEventListener("click", () => go(state.layout.id, t.id));
       box.appendChild(b);
     }
   }
 
-  // ---------- plan drawing ----------
+  // ---------- panels: one per level shown ----------
   const imgCache = {};
   function loadImage(lv) {
     if (!imgCache[lv.id]) imgCache[lv.id] = new Promise((res) => { const im = new Image(); im.onload = im.onerror = () => res(); im.src = lv.image; });
     return imgCache[lv.id];
   }
+  const textFits = (t, size, room) => t.length * size * 0.56 <= room;
 
-  function textFits(t, size, room) { return t.length * size * 0.56 <= room; }
-
-  function renderPlan() {
-    const lv = state.level, lay = state.layout, d = lay.levels[lv.id] || {};
-    for (const g of [gZones, gKc, gPits, gLabels]) g.textContent = "";
-    overlays.textContent = ""; state.captions = [];
-    tip.hidden = true;
-
-    loading.hidden = false;
-    img.removeAttribute("href");
-    loadImage(lv).then(() => {
-      if (state.level !== lv) return;
-      img.setAttribute("href", lv.image);
-      loading.hidden = true;
-    });
-    img.setAttribute("x", lv.x0); img.setAttribute("y", lv.y0);
-    img.setAttribute("width", lv.x1 - lv.x0); img.setAttribute("height", lv.y1 - lv.y0);
-    img.setAttribute("preserveAspectRatio", "none");
-
+  function drawLevel(d, gZones, gKc, gPits, gLabels) {
     for (const z of d.zones || []) {
       const r = svgEl("rect", { class: "zone", x: z.rect[0], y: z.rect[1], width: z.rect[2], height: z.rect[3] }, gZones);
       svgEl("title", {}, r).textContent = z.name;
@@ -153,130 +138,226 @@
       if (l.rot) t.setAttribute("transform", `rotate(${-l.rot} ${l.x} ${l.y})`);
       t.textContent = l.t;
     }
-    for (const c of d.captions || []) {
-      const div = document.createElement("div");
-      div.className = "cap" + (/empty/i.test(c.lines[1] || "") ? " empty" : "");
-      div.innerHTML = `${esc(c.lines[0])}<small>${esc(c.lines.slice(1).join(" "))}</small>`;
-      overlays.appendChild(div);
-      state.captions.push({ el: div, x: c.x, y: c.y });
-    }
-    const msg = d.note || (!d.pits || !d.pits.length ? "No pits on this level in this layout." : "");
-    note.hidden = !msg; note.textContent = msg;
-    fit();
   }
 
-  // ---------- view: pan and zoom ----------
-  const size = () => ({ W: stage.clientWidth || 1, H: stage.clientHeight || 1 });
+  function buildPanels() {
+    const lay = state.layout, levels = state.mode === "all" ? LEVELS : [levelById(state.mode)], many = levels.length > 1;
+    panelsBox.textContent = ""; state.panels = []; tip.hidden = true; lit = null;
+    panelsBox.className = "panels " + (many ? "multi" : "single");
+    for (const lv of levels) {
+      const d = lay.levels[lv.id] || {}, [ox, oy] = offset(lv), n = pitsOn(lay, lv.id);
+      const el = document.createElement("section");
+      el.className = "panel";
+      const svg = svgEl("svg", { role: "img", "aria-label": `${lv.name} plan`, tabindex: "0" }, el);
+      const world = svgEl("g", { transform: `translate(${ox} ${oy})` }, svg);
+      const img = svgEl("image", { x: lv.x0, y: lv.y0, width: lv.x1 - lv.x0, height: lv.y1 - lv.y0, preserveAspectRatio: "none" }, world);
+      drawLevel(d, svgEl("g", { class: "l-zones" }, world), svgEl("g", { class: "l-kc" }, world),
+        svgEl("g", {}, world), svgEl("g", { class: "l-labels" }, world));
+      // crosshair, drawn in the shared frame: marks the spot under the pointer on the other levels
+      const xh = svgEl("g", { class: "xh", display: "none" }, svg);
+      const xh1 = svgEl("line", {}, xh), xh2 = svgEl("line", {}, xh), xhc = svgEl("circle", {}, xh);
+
+      const ov = document.createElement("div");
+      ov.className = "overlays"; el.appendChild(ov);
+      const captions = (d.captions || []).map((c) => {
+        const div = document.createElement("div");
+        div.className = "cap" + (/empty/i.test(c.lines[1] || "") ? " empty" : "");
+        div.innerHTML = `${esc(c.lines[0])}<small>${esc(c.lines.slice(1).join(" "))}</small>`;
+        ov.appendChild(div);
+        return { el: div, x: c.x + ox, y: c.y + oy };
+      });
+
+      if (many) {
+        const t = document.createElement("div");
+        t.className = "ptitle" + (n ? "" : " none");
+        const extra = d.note && !/^No pits/i.test(d.note) ? `<small>${esc(d.note)}</small>` : "";
+        t.innerHTML = `<b>${esc(lv.name)}</b><span>${n ? n + " pits" : "no pits"}</span>${extra}`;
+        el.appendChild(t);
+      } else {
+        const msg = d.note || (n ? "" : "No pits on this level in this layout.");
+        if (msg) { const nt = document.createElement("div"); nt.className = "note"; nt.textContent = msg; el.appendChild(nt); }
+      }
+      const loading = document.createElement("div");
+      loading.className = "loading"; loading.textContent = "Loading plan…"; el.appendChild(loading);
+      loadImage(lv).then(() => { img.setAttribute("href", lv.image); loading.hidden = true; });
+
+      panelsBox.appendChild(el);
+      const p = { lv, el, svg, ox, oy, captions, xh, xh1, xh2, xhc, W: 1, H: 1 };
+      state.panels.push(p);
+      bind(p);
+    }
+    state.box = fitBox();
+    arrange();
+    measure();
+  }
+
+  // the area to fit: one level's plan, or for all levels the part every plan covers,
+  // widened to take in anything this layout draws
+  function fitBox() {
+    const lay = state.layout, ps = state.panels;
+    const crop = (p) => [p.lv.x0 + p.ox, p.lv.y0 + p.oy, p.lv.x1 + p.ox, p.lv.y1 + p.oy];
+    if (ps.length === 1) return crop(ps[0]);
+    let b = ps.map(crop).reduce((a, c) => [Math.max(a[0], c[0]), Math.max(a[1], c[1]), Math.min(a[2], c[2]), Math.min(a[3], c[3])]);
+    for (const p of ps) {
+      const d = lay.levels[p.lv.id] || {};
+      const rects = [...(d.zones || []).map((z) => z.rect), ...(d.pits || []).map((q) => q.slice(1, 5)), ...(d.dashed || [])];
+      for (const [x, y, w, h] of rects) {
+        b = [Math.min(b[0], x + p.ox), Math.min(b[1], y + p.oy), Math.max(b[2], x + w + p.ox), Math.max(b[3], y + h + p.oy)];
+      }
+    }
+    return b;
+  }
+
+  // three panels side by side or stacked, whichever shows the plans bigger
+  function arrange() {
+    const n = state.panels.length;
+    if (n < 2) return;
+    const W = stage.clientWidth, H = stage.clientHeight, b = state.box;
+    const sc = (w, h) => Math.min((w - 24) / (b[2] - b[0]), (h - 52) / (b[3] - b[1]));
+    const row = sc(W / n, H) >= sc(W, H / n);
+    panelsBox.classList.toggle("row", row);
+    panelsBox.classList.toggle("col", !row);
+  }
+  function measure() {
+    for (const p of state.panels) { p.W = p.el.clientWidth || 1; p.H = p.el.clientHeight || 1; }
+  }
+
+  // ---------- view: pan and zoom, shared by all panels ----------
+  const multi = () => state.panels.length > 1;
   function fitScale() {
-    const lv = state.level, { W, H } = size();
-    return Math.max(0.05, Math.min((W - 24) / (lv.x1 - lv.x0), (H - 24) / (lv.y1 - lv.y0)));
+    const b = state.box, p = state.panels[0], top = multi() ? 28 : 0;
+    return Math.max(0.05, Math.min((p.W - 24) / (b[2] - b[0]), (p.H - 24 - top) / (b[3] - b[1])));
   }
   function apply() {
-    const { W, H } = size(), v = state.view;
-    state.size = { W, H };
-    svg.setAttribute("viewBox", `${v.x} ${v.y} ${W / v.s} ${H / v.s}`);
-    svg.classList.toggle("far", v.s < 5);
-    svg.classList.toggle("mid", v.s >= 5 && v.s < 12);
-    for (const c of state.captions) {
-      c.el.style.left = (c.x - v.x) * v.s + "px";
-      c.el.style.top = (c.y - v.y) * v.s + "px";
+    const v = state.view;
+    for (const p of state.panels) {
+      const vx = v.cx - p.W / 2 / v.s, vy = v.cy - p.H / 2 / v.s;
+      p.svg.setAttribute("viewBox", `${vx} ${vy} ${p.W / v.s} ${p.H / v.s}`);
+      for (const c of p.captions) {
+        // keep a caption inside its panel while the spot it labels is in view
+        let x = (c.x - vx) * v.s;
+        const half = (c.w || (c.w = c.el.offsetWidth)) / 2 + 4;
+        if (x >= 0 && x <= p.W) x = Math.max(half, Math.min(p.W - half, x));
+        c.el.style.left = x + "px";
+        c.el.style.top = (c.y - vy) * v.s + "px";
+      }
+      if (p.xhOn) p.xhc.setAttribute("r", 7 / v.s);
     }
+    stage.classList.toggle("far", v.s < 5);
+    stage.classList.toggle("mid", v.s >= 5 && v.s < 12);
     // scale bar: a round length between 50 and 160 px
     const steps = [1, 2, 5, 10, 20, 50, 100, 200];
     const m = steps.find((x) => x * v.s >= 50) || 200;
     $("#scalebar i").style.width = m * v.s + "px";
     $("#scalebar span").textContent = `${m} m`;
   }
-  function setView(x, y, s) {
-    const f = fitScale();
-    s = Math.max(f * 0.6, Math.min(80, s));
-    state.view = { x, y, s }; apply();
+  function setView(cx, cy, s) {
+    s = Math.max(fitScale() * 0.6, Math.min(80, s));
+    state.view = { cx, cy, s }; apply();
   }
   function fit() {
-    const lv = state.level, { W, H } = size(), s = fitScale();
+    const b = state.box, s = fitScale();
     state.touched = false;
-    setView(lv.x0 - (W / s - (lv.x1 - lv.x0)) / 2, lv.y0 - (H / s - (lv.y1 - lv.y0)) / 2, s);
+    // with level titles, nudge the plan down so the title doesn't cover it
+    setView((b[0] + b[2]) / 2, (b[1] + b[3]) / 2 - (multi() ? 14 / s : 0), s);
   }
-  function zoomAt(px, py, factor) {
+  function zoomAt(p, px, py, factor) {
     state.touched = true;
-    const v = state.view, wx = v.x + px / v.s, wy = v.y + py / v.s;
+    const v = state.view, wx = v.cx + (px - p.W / 2) / v.s, wy = v.cy + (py - p.H / 2) / v.s;
     const s = Math.max(fitScale() * 0.6, Math.min(80, v.s * factor));
-    setView(wx - px / s, wy - py / s, s);
+    setView(wx - (px - p.W / 2) / s, wy - (py - p.H / 2) / s, s);
   }
-  const local = (e) => { const r = stage.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
-
-  svg.addEventListener("wheel", (e) => {
-    e.preventDefault();
-    const [px, py] = local(e);
-    zoomAt(px, py, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)));
-  }, { passive: false });
+  const zoomCentre = (f) => { const p = state.panels[0]; if (p) zoomAt(p, p.W / 2, p.H / 2, f); };
 
   const ptrs = new Map();
   let pinch = null, moved = 0;
-  svg.addEventListener("pointerdown", (e) => {
-    svg.setPointerCapture(e.pointerId);
-    ptrs.set(e.pointerId, local(e));
-    moved = 0;
-    if (ptrs.size === 2) {
-      const [a, b] = [...ptrs.values()];
-      pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] };
-    }
-    svg.classList.add("dragging");
-  });
-  svg.addEventListener("pointermove", (e) => {
-    const p = local(e);
-    if (!ptrs.has(e.pointerId)) { hover(e, p); return; }
-    const prev = ptrs.get(e.pointerId);
-    ptrs.set(e.pointerId, p);
-    if (ptrs.size === 1) {
-      const v = state.view;
-      state.touched = true;
-      moved += Math.abs(p[0] - prev[0]) + Math.abs(p[1] - prev[1]);
-      setView(v.x - (p[0] - prev[0]) / v.s, v.y - (p[1] - prev[1]) / v.s, v.s);
-      if (moved > 4) tip.hidden = true;
-    } else if (ptrs.size === 2 && pinch) {
-      const [a, b] = [...ptrs.values()];
-      const d = Math.hypot(a[0] - b[0], a[1] - b[1]), m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-      const v = state.view;
-      setView(v.x - (m[0] - pinch.m[0]) / v.s, v.y - (m[1] - pinch.m[1]) / v.s, v.s);
-      zoomAt(m[0], m[1], d / pinch.d);
-      pinch = { d, m }; moved = 99;
-    }
-  });
-  const up = (e) => {
-    ptrs.delete(e.pointerId);
-    if (ptrs.size < 2) pinch = null;
-    if (!ptrs.size) svg.classList.remove("dragging");
-    if (moved < 5 && e.type === "pointerup") showPit(e, local(e));
-  };
-  svg.addEventListener("pointerup", up);
-  svg.addEventListener("pointercancel", up);
-  svg.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") tip.hidden = true; });
-  svg.addEventListener("dblclick", (e) => { const [px, py] = local(e); zoomAt(px, py, 2); });
-  svg.addEventListener("keydown", (e) => {
-    const { W, H } = size(), v = state.view, k = e.key, step = 60 / v.s;
-    if (k === "+" || k === "=") zoomAt(W / 2, H / 2, 1.4);
-    else if (k === "-" || k === "_") zoomAt(W / 2, H / 2, 1 / 1.4);
-    else if (k === "0") fit();
-    else if (k === "ArrowLeft") setView(v.x - step, v.y, v.s);
-    else if (k === "ArrowRight") setView(v.x + step, v.y, v.s);
-    else if (k === "ArrowUp") setView(v.x, v.y - step, v.s);
-    else if (k === "ArrowDown") setView(v.x, v.y + step, v.s);
-    else return;
-    e.preventDefault();
-  });
-  $("#zoomIn").addEventListener("click", () => { const { W, H } = size(); zoomAt(W / 2, H / 2, 1.5); });
-  $("#zoomOut").addEventListener("click", () => { const { W, H } = size(); zoomAt(W / 2, H / 2, 1 / 1.5); });
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+
+  function bind(p) {
+    const s = p.svg;
+    const loc = (e) => { const r = p.el.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    s.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const [x, y] = loc(e);
+      zoomAt(p, x, y, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)));
+      cross(p, x, y);
+    }, { passive: false });
+    s.addEventListener("pointerdown", (e) => {
+      s.setPointerCapture(e.pointerId);
+      ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+      moved = 0;
+      if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch = { d: dist(a, b), m: mid(a, b) }; }
+      stage.classList.add("dragging");
+    });
+    s.addEventListener("pointermove", (e) => {
+      if (!ptrs.has(e.pointerId)) { hover(e, p, loc(e)); return; }
+      const prev = ptrs.get(e.pointerId), cur = [e.clientX, e.clientY], v = state.view;
+      ptrs.set(e.pointerId, cur);
+      if (ptrs.size === 1) {
+        state.touched = true;
+        moved += Math.abs(cur[0] - prev[0]) + Math.abs(cur[1] - prev[1]);
+        setView(v.cx - (cur[0] - prev[0]) / v.s, v.cy - (cur[1] - prev[1]) / v.s, v.s);
+        if (moved > 4) tip.hidden = true;
+      } else if (ptrs.size === 2 && pinch) {
+        const [a, b] = [...ptrs.values()], d = dist(a, b), m = mid(a, b), r = p.el.getBoundingClientRect();
+        setView(v.cx - (m[0] - pinch.m[0]) / v.s, v.cy - (m[1] - pinch.m[1]) / v.s, v.s);
+        zoomAt(p, m[0] - r.left, m[1] - r.top, d / pinch.d);
+        pinch = { d, m }; moved = 99;
+      }
+    });
+    const up = (e) => {
+      if (!ptrs.delete(e.pointerId)) return;
+      if (ptrs.size < 2) pinch = null;
+      if (!ptrs.size) stage.classList.remove("dragging");
+      if (moved < 5 && e.type === "pointerup") tap(e, p, loc(e));
+    };
+    s.addEventListener("pointerup", up);
+    s.addEventListener("pointercancel", up);
+    s.addEventListener("pointerleave", (e) => {
+      if (e.pointerType === "mouse" && !ptrs.size) { tip.hidden = true; cross(null); }
+    });
+    s.addEventListener("dblclick", (e) => { const [x, y] = loc(e); zoomAt(p, x, y, 2); });
+    s.addEventListener("keydown", (e) => {
+      const v = state.view, k = e.key, step = 60 / v.s;
+      if (k === "+" || k === "=") zoomCentre(1.4);
+      else if (k === "-" || k === "_") zoomCentre(1 / 1.4);
+      else if (k === "0") fit();
+      else if (k === "ArrowLeft") { state.touched = true; setView(v.cx - step, v.cy, v.s); }
+      else if (k === "ArrowRight") { state.touched = true; setView(v.cx + step, v.cy, v.s); }
+      else if (k === "ArrowUp") { state.touched = true; setView(v.cx, v.cy - step, v.s); }
+      else if (k === "ArrowDown") { state.touched = true; setView(v.cx, v.cy + step, v.s); }
+      else return;
+      e.preventDefault();
+    });
+  }
+  $("#zoomIn").addEventListener("click", () => zoomCentre(1.5));
+  $("#zoomOut").addEventListener("click", () => zoomCentre(1 / 1.5));
   $("#zoomFit").addEventListener("click", fit);
 
   new ResizeObserver(() => {
-    if (!state.level) return;
-    const prev = state.size, { W, H } = size(), v = state.view;
-    // first real size, or the stage was hidden: fit the plan; otherwise keep the same centre
-    if (!prev || prev.W < 80 || prev.H < 80 || !state.touched) { fit(); return; }
-    const cx = v.x + prev.W / 2 / v.s, cy = v.y + prev.H / 2 / v.s;
-    setView(cx - W / 2 / v.s, cy - H / 2 / v.s, v.s);
+    if (!state.panels.length) return;
+    arrange(); measure();
+    if (state.touched) apply(); else fit();
   }).observe(stage);
+
+  // ---------- crosshair: the same spot on the other levels ----------
+  // mouse: follows the pointer and shows on the other panels; touch: a tap pins it on every panel
+  function cross(src, x, y, everywhere) {
+    const v = state.view;
+    const wx = src ? v.cx + (x - src.W / 2) / v.s : 0, wy = src ? v.cy + (y - src.H / 2) / v.s : 0;
+    for (const p of state.panels) {
+      const on = !!src && multi() && (everywhere || p !== src);
+      p.xhOn = on;
+      p.xh.setAttribute("display", on ? "inline" : "none");
+      if (!on) continue;
+      const L = 5000;
+      for (const [ln, a] of [[p.xh1, [wx - L, wy, wx + L, wy]], [p.xh2, [wx, wy - L, wx, wy + L]]]) {
+        ln.setAttribute("x1", a[0]); ln.setAttribute("y1", a[1]); ln.setAttribute("x2", a[2]); ln.setAttribute("y2", a[3]);
+      }
+      p.xhc.setAttribute("cx", wx); p.xhc.setAttribute("cy", wy); p.xhc.setAttribute("r", 7 / v.s);
+    }
+  }
 
   // ---------- pit tooltip ----------
   function pitText(g) {
@@ -285,42 +366,46 @@
   }
   let lit = null;
   function light(g) { if (lit) lit.classList.remove("on"); lit = g; if (g) g.classList.add("on"); }
-  function hover(e, p) {
-    if (e.pointerType !== "mouse") return;
-    const g = e.target.closest && e.target.closest(".pit");
-    if (!g) { tip.hidden = true; return; }
-    tip.textContent = pitText(g); tip.style.left = p[0] + "px"; tip.style.top = p[1] + "px"; tip.hidden = false;
+  function showTip(p, x, y, g) {
+    const r = p.el.getBoundingClientRect(), sr = stage.getBoundingClientRect();
+    tip.textContent = pitText(g);
+    tip.style.left = x + r.left - sr.left + "px";
+    tip.style.top = y + r.top - sr.top + "px";
+    tip.hidden = false;
   }
-  function showPit(e, p) {
+  function hover(e, p, [x, y]) {
+    if (e.pointerType !== "mouse") return;
+    cross(p, x, y);
+    const g = e.target.closest && e.target.closest(".pit");
+    if (g) showTip(p, x, y, g); else tip.hidden = true;
+  }
+  function tap(e, p, [x, y]) {
+    if (e.pointerType !== "mouse") cross(p, x, y, true);
     const g = e.target.closest && e.target.closest(".pit");
     if (!g) { light(null); if (e.pointerType !== "mouse") tip.hidden = true; return; }
-    light(g);
-    tip.textContent = pitText(g); tip.style.left = p[0] + "px"; tip.style.top = p[1] + "px"; tip.hidden = false;
+    light(g); showTip(p, x, y, g);
   }
 
   // ---------- layers ----------
   document.querySelectorAll("#layers input").forEach((cb) => {
-    cb.addEventListener("change", () => svg.classList.toggle("hide-" + cb.dataset.layer, !cb.checked));
+    cb.addEventListener("change", () => stage.classList.toggle("hide-" + cb.dataset.layer, !cb.checked));
   });
 
-  // ---------- routing: #<layout>/<level> ----------
-  function go(layoutId, levelId) {
+  // ---------- routing: #<layout>/<all|level> ----------
+  function go(layoutId, mode) {
     const lay = LAYOUTS.find((l) => l.id === layoutId) || LAYOUTS[0];
-    let lid = levelId;
-    if (!lid || !levelById(lid)) {
-      // default to the level holding the most pits
-      lid = [...LEVELS].sort((a, b) => pitsOn(lay, b.id) - pitsOn(lay, a.id))[0].id;
-    }
-    const h = `#${lay.id}/${lid}`;
+    const m = mode === "all" || levelById(mode) ? mode : "all";
+    const h = `#${lay.id}/${m}`;
     if (location.hash !== h) history.replaceState(null, "", h);
-    show(lay, levelById(lid));
-  }
-  function show(lay, lv) {
-    const layoutChanged = state.layout !== lay;
-    state.layout = lay; state.level = lv;
+    const layoutChanged = state.layout !== lay, modeChanged = state.mode !== m || !state.panels.length;
+    state.layout = lay; state.mode = m;
+    document.body.classList.toggle("all-levels", m === "all");
     if (layoutChanged) renderDetail();
     renderTabs();
-    renderPlan();
+    if (!layoutChanged && !modeChanged) return;
+    buildPanels();
+    // keep the spot and zoom the user picked when switching level or layout; otherwise fit
+    if (state.touched) setView(state.view.cx, state.view.cy, state.view.s); else fit();
   }
   window.addEventListener("hashchange", () => {
     const [a, b] = decodeURIComponent(location.hash.slice(1)).split("/");
@@ -334,6 +419,6 @@
   renderList();
   const [a, b] = decodeURIComponent(location.hash.slice(1)).split("/");
   go(a, b);
-  // preload the other levels' plans in the background
+  // load the other levels' plans in the background
   setTimeout(() => LEVELS.forEach(loadImage), 1500);
 })();
