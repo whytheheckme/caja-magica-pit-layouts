@@ -54,11 +54,13 @@
     ["storage", "General storage", "#a1887f"],
     ["clear", "Keep clear", "#757575"],
   ];
-  const FIT_DEFAULTS = { aisle: 2.7, pinch: 2.5, crossEvery: 8, doorClear: 5 };
+  const FIT_DEFAULTS = { aisle: 2.7, pinch: 2.5, crossEvery: 8, doorClear: 5, pitW: 3, pitD: 3 };
   // rules 2 (Dec 2026): door clearances, aligned cross aisles every 8 pits, aisles must reach a door or open edge.
   // Drafts saved under the first rules (no cross aisles by default) are moved onto these.
   const RULES = 2;
   function migrate(d) {
+    // settings added later (pit size) take their defaults
+    for (const [k, v] of Object.entries(FIT_DEFAULTS)) if (d.fit && !Number.isFinite(+d.fit[k])) d.fit[k] = v;
     if (d.rules === RULES) return d;
     d.fit = { ...FIT_DEFAULTS, ...(d.fit || {}) };
     if (!+d.fit.crossEvery) d.fit.crossEvery = FIT_DEFAULTS.crossEvery;
@@ -239,7 +241,8 @@
         for (const sgn of [1, -1]) { xs.push(px + sgn * dep * n[0]); ys.push(py + sgn * dep * n[1]); }
       }
       const x0 = Math.min(...xs), y0 = Math.min(...ys);
-      out.push({ kind: "door", rect: [+x0.toFixed(2), +y0.toFixed(2), +(Math.max(...xs) - x0).toFixed(2), +(Math.max(...ys) - y0).toFixed(2)] });
+      out.push({ kind: "door", rect: [+x0.toFixed(2), +y0.toFixed(2), +(Math.max(...xs) - x0).toFixed(2), +(Math.max(...ys) - y0).toFixed(2)],
+        door: [ax, ay, bx, by] });
     }
     zoneCache.set(key, out);
     return out;
@@ -279,7 +282,7 @@
   const shapeOf = (g) => (g.rect ? { rect: g.rect } : { poly: g.poly, bb: g.bb });
 
   async function computeFit(d) {
-    const res = { total: 0, byLevel: {}, parts: [], area: 0 };
+    const res = { total: 0, byLevel: {}, openings: {}, parts: [], area: 0 };
     let n = 1;
     for (const lv of LEVELS) {
       const mine = d.shapes.filter((s) => s.item === "pits" && s.level === lv.id).map(geom).filter(Boolean);
@@ -289,7 +292,7 @@
         grid: GRID, fit: d.fit, ob, shapes: mine.map(shapeOf),
         others: d.shapes.filter((s) => s.item !== "pits" && s.level === lv.id).map(geom).filter(Boolean).map(shapeOf),
         clear: measuredClear(lv.id).map((k) => k.rect),
-        doors: doorZones(lv.id, d.fit).map((z) => z.rect),
+        doors: doorZones(lv.id, d.fit).map((z) => ({ rect: z.rect, door: z.door })),
         blocks: ((FIXED[lv.id] || {}).blocks || []).map((b) => b.rect),
       };
       const out = await fitJob(job);
@@ -303,6 +306,7 @@
         for (const [x, y, w, h, part] of out.pits) if (part === pi) pits.push([n++, x, y, w, h, ai]);
       });
       res.byLevel[lv.id] = pits;
+      res.openings[lv.id] = out.openings || [];
       res.total += pits.length;
     }
     return res;
@@ -342,7 +346,8 @@
   function levelData(lay, lid) {
     if (!isDraft(lay)) return lay.levels[lid] || {};
     const f = fitOf(lay), fx = FIXED[lid] || {};
-    return { pits: f ? f.byLevel[lid] || [] : [], keepClear: [...doorZones(lid, lay.fit), ...measuredClear(lid)], blocks: fx.blocks || [],
+    const gaps = f && f.openings ? (f.openings[lid] || []).map((rect) => ({ kind: "opening", rect })) : [];
+    return { pits: f ? f.byLevel[lid] || [] : [], keepClear: [...doorZones(lid, lay.fit), ...gaps, ...measuredClear(lid)], blocks: fx.blocks || [],
       shapes: lay.shapes.filter((s) => s.level === lid) };
   }
   const pitsOn = (lay, lid) => (levelData(lay, lid).pits || []).length;
@@ -489,26 +494,32 @@
       <h2>Pit fitter <span class="fitting" id="fitStatus" hidden>fitting…</span></h2>
       <div class="fitset">
         <label>Pits needed <input type="number" min="1" step="1" data-fit="needed" value="${d.needed}" ${ro ? "readonly" : ""}></label>
+        <label>Pit size <span><input type="number" min="1" max="12" step="0.1" data-fit="pitW" value="${d.fit.pitW}" ${ro ? "readonly" : ""} aria-label="Pit width, along the aisle"> ×
+          <input type="number" min="1" max="12" step="0.1" data-fit="pitD" value="${d.fit.pitD}" ${ro ? "readonly" : ""} aria-label="Pit depth"> m</span></label>
         <label>Aisle width <span><input type="number" min="1.5" max="6" step="0.1" data-fit="aisle" value="${d.fit.aisle}" ${ro ? "readonly" : ""}> m</span></label>
         <label>Narrowest beside a column <span><input type="number" min="1" max="6" step="0.1" data-fit="pinch" value="${d.fit.pinch}" ${ro ? "readonly" : ""}> m</span></label>
         <label>Cross aisle after <select data-fit="crossEvery" ${ro ? "disabled" : ""}>${cross}</select></label>
         <label>Clear in front of doors <span><input type="number" min="0" max="15" step="0.5" data-fit="doorClear" value="${d.fit.doorClear}" ${ro ? "readonly" : ""}> m</span></label>
       </div>
       <div id="fitParts"></div>
-      <p class="meta">How it fits: 3 × 3 m pits, every pit facing an aisle no other pit stands in. Aisles count
-        only inside the pit area, so include them when you draw it. Walls first: pits are lined along the walls,
-        backs to the wall, then the middle is filled with single or back-to-back rows. Cross aisles cut the
-        rows at the same places in every row, so they run straight through; pits backed by a wall aren't cut.
-        Pits stay off walls, columns, voids, other items' areas, 0.8 m around fire equipment, and a clear
-        zone at each door: the door's width plus 1 m each side, as deep as the setting above (and at least
-        1 m past the door swing) on both sides of the wall, shown in red on the plan. Aisles may pass
-        through those zones. A pit whose aisle doesn't lead, at the narrowest-aisle width, to a door or an
-        open edge of the pit area is dropped. It tries rows both ways, with and without the walls lined, and
-        an L-shaped area cut at its corner, and keeps the best: pits count 1, pits against a wall 1.5, each
-        separate run of pits −0.5, and pits standing alone in the floor nothing (they're kept, but don't
-        decide the layout). A clicked room is grown up to 0.4 m to reach its walls. Doors are read
-        from the swing arcs on the plans; on Level -2 the measured door zones are added. A door drawn
-        without an arc can be missed: assign a Keep clear area in front of it.</p>`;
+      <p class="meta">How it fits: ${d.fit.pitW} × ${d.fit.pitD} m pits (width along the aisle × depth), every pit
+        facing an aisle no other pit stands in, with at least two thirds of its front open straight onto the
+        aisle. Aisles count only inside the pit area, so include them when you draw it. Walls first: pits are
+        lined along the walls, backs to the wall, then the middle is filled with single or back-to-back rows,
+        then any gap where a pit fits against a wall, in line with a row, or back to back with another pit.
+        Cross aisles cut the rows at the same places in every row, so they run straight through; pits backed
+        by a wall aren't cut. Pits stay off walls, columns, voids, other items' areas, 0.8 m around fire
+        equipment, and a clear zone at each door: the door's width plus 1 m each side, as deep as the setting
+        above (and at least 1 m past the door swing) on both sides of the wall, counting only floor reached
+        from the door, not through a wall. A gap in a clicked room's walls that no door zone covers gets
+        the same zone. Zones are shown in red on the plan; aisles may pass through them. A pit whose aisle
+        doesn't lead, at the narrowest-aisle width, to a door or an open edge of the pit area is dropped, and
+        a pit standing alone in the floor (no wall behind, no pit beside or behind it) is left out. It tries
+        rows both ways, with and without the walls lined, and an L-shaped area cut at its corner, and keeps
+        the best: pits count 1, pits against a wall 1.3, each separate run of pits −0.5. A clicked room is
+        grown up to 0.4 m to reach its walls. Doors are read from the swing arcs on the plans; on Level -2
+        the measured door zones are added. A double-swing door drawn without an arc can be missed: assign a
+        Keep clear area in front of it.</p>`;
     updateFitSummary();
     document.title = `${d.name} · Caja Mágica pit layouts`;
   }
@@ -536,8 +547,11 @@
       <td class="n">${p.count}</td><td class="n">#${p.first}–${p.last}</td></tr>`).join("")
       + (empty.length ? `<tr><td colspan="3" class="meta">${empty.length} more part${empty.length > 1 ? "s" : ""}
         (${fmt(empty.reduce((a, p) => a + p.m2, 0))} m² in all) too small or narrow for a pit</td></tr>` : "");
+    // floor per pit, aisle share included: 15–18 m² for 3 x 3 m pits on 2.7 m aisles, scaled to these
+    const per = ((+d.fit.pitW || 3) * ((+d.fit.pitD || 3) + (+d.fit.aisle || 2.7) / 2)) / (3 * (3 + 1.35));
+    const perLo = Math.round(15 * per), perHi = Math.round(18 * per);
     const short = t.total < t.needed
-      ? `<p class="meta st-short">${t.needed - t.total} short. At about 15–18 m² of floor per pit including its aisle, that's roughly ${fmt((t.needed - t.total) * 15)}–${fmt((t.needed - t.total) * 18)} m² more pit area.</p>` : "";
+      ? `<p class="meta st-short">${t.needed - t.total} short. At about ${fmt(perLo)}–${fmt(perHi)} m² of floor per pit including its aisle, that's roughly ${fmt((t.needed - t.total) * perLo)}–${fmt((t.needed - t.total) * perHi)} m² more pit area.</p>` : "";
     parts.innerHTML = `<table><thead><tr><th>Part of the pit area</th><th class="n">Pits</th><th class="n">Numbers</th></tr></thead>
       <tbody>${rows}</tbody><tfoot><tr><td>Total</td><td class="n">${f.total}</td><td></td></tr></tfoot></table>${short}`;
   }
@@ -605,7 +619,8 @@
     if (t.dataset.fit) {
       const k = t.dataset.fit, v = +t.value;
       const zeroOK = k === "crossEvery" || k === "doorClear";
-      if (!Number.isFinite(v) || v < 0 || (v === 0 && !zeroOK)) { t.value = k === "needed" ? d.needed : d.fit[k]; return; }
+      const tooBig = (k === "pitW" || k === "pitD") && (v < 1 || v > 12);
+      if (!Number.isFinite(v) || v < 0 || (v === 0 && !zeroOK) || tooBig) { t.value = k === "needed" ? d.needed : d.fit[k]; return; }
       mutate((dd) => { if (k === "needed") dd.needed = Math.round(v); else dd.fit[k] = k === "crossEvery" ? Math.round(v) : Math.round(v * 10) / 10; }, { full: false });
       updateFitSummary();
     }
@@ -646,13 +661,13 @@
   const unb64url = (str) => Uint8Array.from(atob(str.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
   function pack(d) {
     const idx = new Map(d.items.map((it, i) => [it.id, i]));
-    return { v: 1, r: RULES, n: d.name, nd: d.needed, f: [d.fit.aisle, d.fit.pinch, d.fit.crossEvery, d.fit.doorClear],
+    return { v: 1, r: RULES, n: d.name, nd: d.needed, f: [d.fit.aisle, d.fit.pinch, d.fit.crossEvery, d.fit.doorClear, d.fit.pitW, d.fit.pitD],
       it: d.items.map((it) => [it.id, it.name, it.color]),
       sh: d.shapes.map((s) => [idx.get(s.item), s.level, s.type === "rect" ? 1 : 0, +s.x.toFixed(2), +s.y.toFixed(2),
         ...(s.type === "rect" ? [+s.w.toFixed(2), +s.h.toFixed(2)] : [])]) };
   }
   function unpack(p) {
-    return cleanDraft({ name: p.n, needed: p.nd, rules: p.r, fit: { aisle: p.f[0], pinch: p.f[1], crossEvery: p.f[2], doorClear: p.f[3] },
+    return cleanDraft({ name: p.n, needed: p.nd, rules: p.r, fit: { aisle: p.f[0], pinch: p.f[1], crossEvery: p.f[2], doorClear: p.f[3], pitW: p.f[4], pitD: p.f[5] },
       items: p.it.map(([id, name, color]) => ({ id, name, color })),
       shapes: p.sh.map(([i, level, rect, x, y, w, h]) => ({ item: (p.it[i] || [])[0], level, type: rect ? "rect" : "room", x, y, w, h })) });
   }
