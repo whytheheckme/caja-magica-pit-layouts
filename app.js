@@ -54,13 +54,25 @@
     ["storage", "General storage", "#a1887f"],
     ["clear", "Keep clear", "#757575"],
   ];
-  const FIT_DEFAULTS = { aisle: 2.7, pinch: 2.5, crossEvery: 0 };
+  const FIT_DEFAULTS = { aisle: 2.7, pinch: 2.5, crossEvery: 8, doorClear: 5 };
+  // rules 2 (Dec 2026): door clearances, aligned cross aisles every 8 pits, aisles must reach a door or open edge.
+  // Drafts saved under the first rules (no cross aisles by default) are moved onto these.
+  const RULES = 2;
+  function migrate(d) {
+    if (d.rules === RULES) return d;
+    d.fit = { ...FIT_DEFAULTS, ...(d.fit || {}) };
+    if (!+d.fit.crossEvery) d.fit.crossEvery = FIT_DEFAULTS.crossEvery;
+    if (!Number.isFinite(+d.fit.doorClear)) d.fit.doorClear = FIT_DEFAULTS.doorClear;
+    d.rules = RULES;
+    delete d.lastTotal;
+    return d;
+  }
   const uid = (p) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
   function newDraft(name) {
     const now = new Date().toISOString();
     return {
-      v: 1, id: uid("d"), name: name || "Untitled layout", created: now, updated: now, needed: 188,
+      v: 1, id: uid("d"), name: name || "Untitled layout", created: now, updated: now, needed: 188, rules: RULES,
       fit: { ...FIT_DEFAULTS }, items: DEFAULT_ITEMS.map(([id, nm, color]) => ({ id, name: nm, color })), shapes: [],
     };
   }
@@ -68,7 +80,8 @@
     // accept a draft from a file or link, keeping only what the editor uses
     const out = newDraft(String(d.name || "Imported layout").slice(0, 120));
     if (Number.isFinite(+d.needed) && +d.needed > 0) out.needed = Math.round(+d.needed);
-    for (const k of Object.keys(FIT_DEFAULTS)) if (d.fit && Number.isFinite(+d.fit[k])) out.fit[k] = +d.fit[k];
+    for (const k of Object.keys(FIT_DEFAULTS)) if (d.fit && d.fit[k] != null && Number.isFinite(+d.fit[k])) out.fit[k] = +d.fit[k];
+    if (d.rules !== RULES && !+(d.fit || {}).crossEvery) out.fit.crossEvery = FIT_DEFAULTS.crossEvery;
     if (Array.isArray(d.items) && d.items.length) {
       out.items = d.items.filter((i) => i && i.id && i.name).map((i) => ({
         id: String(i.id).slice(0, 40), name: String(i.name).slice(0, 80),
@@ -85,7 +98,7 @@
     return out;
   }
   function loadDrafts() {
-    try { return (JSON.parse(localStorage.getItem(STORE)) || []).filter((d) => d && d.id && Array.isArray(d.shapes)); }
+    try { return (JSON.parse(localStorage.getItem(STORE)) || []).filter((d) => d && d.id && Array.isArray(d.shapes)).map(migrate); }
     catch (e) { return []; }
   }
   let drafts = loadDrafts();
@@ -208,6 +221,31 @@
   const fits = new Map();                // draft id -> { key, result }
   const fitKey = (d) => JSON.stringify([d.shapes.map((s) => [s.item === "pits", s.level, s.type, s.x, s.y, s.w, s.h]), d.fit]);
 
+  // the clear zone in front of a door: its width plus 1 m each side (at least an aisle wide), as deep as
+  // the doorClear setting on both sides of the wall, and at least 1 m past the door swing
+  const zoneCache = new Map();
+  function doorZones(lid, fit) {
+    const D = Math.max(0, +fit.doorClear || 0), A = +fit.aisle || 2.7, key = lid + ":" + D + ":" + A;
+    if (zoneCache.has(key)) return zoneCache.get(key);
+    const out = [];
+    for (const [ax, ay, bx, by, r] of (ROOMS[lid] || {}).doors || []) {
+      const L = Math.hypot(bx - ax, by - ay);
+      if (L < 0.3) continue;
+      const u = [(bx - ax) / L, (by - ay) / L], n = [-u[1], u[0]];
+      const m = Math.max(1, (A - L) / 2), dep = Math.max(D, r ? r + 1 : 0);
+      if (!dep) continue;
+      const xs = [], ys = [];
+      for (const [px, py] of [[ax - m * u[0], ay - m * u[1]], [bx + m * u[0], by + m * u[1]]]) {
+        for (const sgn of [1, -1]) { xs.push(px + sgn * dep * n[0]); ys.push(py + sgn * dep * n[1]); }
+      }
+      const x0 = Math.min(...xs), y0 = Math.min(...ys);
+      out.push({ kind: "door", rect: [+x0.toFixed(2), +y0.toFixed(2), +(Math.max(...xs) - x0).toFixed(2), +(Math.max(...ys) - y0).toFixed(2)] });
+    }
+    zoneCache.set(key, out);
+    return out;
+  }
+  const measuredClear = (lid) => ((FIXED[lid] || {}).keepClear || []).filter((k) => k.kind !== "door" && k.kind !== "opening");
+
   async function computeFit(d) {
     const res = { total: 0, byLevel: {}, parts: [], area: 0 };
     let n = 1;
@@ -221,6 +259,7 @@
       const GW = Math.ceil((bx1 - gx0 + 1) * GRID), GH = Math.ceil((by1 - gy0 + 1) * GRID);
       // paint the shapes onto the 0.1 m grid exactly (a cell belongs to a shape if its centre is inside)
       const owner = new Uint16Array(GW * GH), other = new Uint8Array(GW * GH), block = new Uint8Array(GW * GH);
+      const doorz = new Uint8Array(GW * GH), hard = new Uint8Array(GW * GH);
       const paint = (arr, gm, v) => {
         if (gm.rect) {
           const [x, y, w, h] = gm.rect;
@@ -245,54 +284,85 @@
           }
         }
       };
-      // which pit shape each cell is in (the later one where they overlap); other items' areas and measured
-      // kept-clear zones (no pits, aisles allowed); solid blocks (neither)
+      // which pit shape each cell is in (the later one where they overlap); other items' areas, door zones
+      // and fire-equipment clearances (no pits, aisles allowed); solid blocks (neither)
       mine.forEach((gm, k) => paint(owner, gm, k + 1));
       for (const s of d.shapes) if (s.item !== "pits" && s.level === lv.id) { const gm = geom(s); if (gm) paint(other, gm, 1); }
-      for (const k of (FIXED[lv.id] || {}).keepClear || []) paint(other, { rect: k.rect }, 1);
+      for (const k of measuredClear(lv.id)) paint(other, { rect: k.rect }, 1);
+      for (const z of doorZones(lv.id, d.fit)) { paint(other, z, 1); paint(doorz, z, 1); }
       for (const b of (FIXED[lv.id] || {}).blocks || []) paint(block, { rect: b.rect }, 1);
       const walk = new Uint8Array(GW * GH), pit = new Uint8Array(GW * GH);
+      const clear = new Uint8Array(GW * GH);
       for (let j = 0; j < GH; j++) {
         const oy = ob ? Math.floor((gy0 + (j + 0.5) / GRID - ob.y0) * ob.px) : -1;
         for (let i = 0; i < GW; i++) {
           const k = j * GW + i;
-          if (!owner[k] || block[k]) continue;
           const ox = ob ? Math.floor((gx0 + (i + 0.5) / GRID - ob.x0) * ob.px) : -1;
           const o = ob && ox >= 0 && oy >= 0 && ox < ob.w && oy < ob.h ? ob.m[oy * ob.w + ox] : 0;
-          if (o > 192) continue;                                           // wall, column, void
-          walk[k] = 1;
-          if (o > 64 || other[k]) continue;                                // kept clear, or another item's area
-          pit[k] = 1;
+          if (o > 192 || block[k]) hard[k] = 1;                            // wall, column, void, solid block
+          else if (o > 64) clear[k] = 1;                                   // kept clear around fire equipment
+        }
+      }
+      for (let k = 0; k < GW * GH; k++) {
+        if (!owner[k] || hard[k]) continue;
+        walk[k] = 1;
+        if (!clear[k] && !other[k]) pit[k] = 1;
+      }
+      // where people get out: in front of a door, or an edge of the area that opens onto more floor
+      // (at least 0.6 m of it, so the gap between a room outline and its wall doesn't count)
+      const exit = new Uint8Array(GW * GH);
+      for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
+        const k = j * GW + i;
+        if (!walk[k]) continue;
+        if (doorz[k]) { exit[k] = 1; continue; }
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const ni = i + dx, nj = j + dy;
+          if (ni < 0 || nj < 0 || ni >= GW || nj >= GH || owner[nj * GW + ni]) continue;
+          let open = true;
+          for (let t = 1; t <= 6 && open; t++) {
+            const ti = i + dx * t, tj = j + dy * t;
+            if (ti < 0 || tj < 0 || ti >= GW || tj >= GH || hard[tj * GW + ti]) open = false;
+          }
+          if (open) { exit[k] = 1; break; }
         }
       }
       const comps = CMFit.components(walk, GW, GH, 9 * GRID * GRID).sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
       const pits = [];
       let named = 0;
       comps.forEach((c) => {
-        const sub = new Uint8Array(c.W * c.H), owners = new Set();
+        const sub = new Uint8Array(c.W * c.H), ex = new Uint8Array(c.W * c.H), own = new Uint16Array(c.W * c.H), owners = new Set();
         for (let j = 0; j < c.H; j++) for (let i = 0; i < c.W; i++) {
           const k = j * c.W + i, K = (c.y0 + j) * GW + c.x0 + i;
           if (!c.free[k]) continue;
           if (pit[K]) sub[k] = 1;
+          if (exit[K]) ex[k] = 1;
+          own[k] = owner[K];
           if (owner[K]) owners.add(owner[K]);
         }
-        let r = CMFit.fit(sub, c.free, c.W, c.H, 1 / GRID, d.fit);
+        let r = CMFit.fit(sub, c.free, c.W, c.H, 1 / GRID, d.fit, ex);
         if (owners.size > 1) {
-          // where several areas touch, also fit each on its own (each can take its own row direction)
-          const alt = { pits: [], count: 0, dirs: new Set() };
+          // where several areas touch, also fit each on its own (each can take its own row direction);
+          // for each, the floor of the areas next to it counts as an open edge
+          const alt = { pits: [], count: 0, dropped: 0, checked: true, dirs: new Set() };
           for (const o of owners) {
-            const ps = new Uint8Array(c.W * c.H), ws = new Uint8Array(c.W * c.H);
+            const ps = new Uint8Array(c.W * c.H), ws = new Uint8Array(c.W * c.H), xo = new Uint8Array(c.W * c.H);
             for (let j = 0; j < c.H; j++) for (let i = 0; i < c.W; i++) {
               const k = j * c.W + i;
-              if (c.free[k] && owner[(c.y0 + j) * GW + c.x0 + i] === o) { ws[k] = 1; ps[k] = sub[k]; }
+              if (!c.free[k] || own[k] !== o) continue;
+              ws[k] = 1; ps[k] = sub[k]; xo[k] = ex[k];
+              if (!xo[k]) for (const m of [i > 0 ? k - 1 : -1, i < c.W - 1 ? k + 1 : -1, k - c.W, k + c.W]) {
+                if (m >= 0 && m < c.W * c.H && c.free[m] && own[m] !== o) { xo[k] = 1; break; }
+              }
             }
-            const q = CMFit.fit(ps, ws, c.W, c.H, 1 / GRID, d.fit);
-            alt.pits.push(...q.pits); alt.count += q.count; if (q.count) alt.dirs.add(q.dir);
+            const q = CMFit.fit(ps, ws, c.W, c.H, 1 / GRID, d.fit, xo);
+            alt.pits.push(...q.pits); alt.count += q.count; alt.dropped += q.dropped; alt.checked = alt.checked && q.checked;
+            if (q.count) alt.dirs.add(q.dir);
           }
-          if (alt.count > r.count) r = { pits: alt.pits, count: alt.count, dir: alt.dirs.size > 1 ? "each area fitted on its own" : [...alt.dirs][0] || r.dir };
+          if (alt.count > r.count) r = { ...alt, dir: alt.dirs.size > 1 ? "each area fitted on its own" : [...alt.dirs][0] || r.dir };
         }
         const ai = res.parts.length, m2 = c.cells / (GRID * GRID);
-        res.parts.push({ name: r.count ? `${lv.name} · area ${++named}` : `${lv.name} · small part`, level: lv.id, count: r.count, first: n, last: n + r.count - 1, dir: r.dir, m2 });
+        res.parts.push({ name: r.count ? `${lv.name} · area ${++named}` : `${lv.name} · small part`, level: lv.id, count: r.count,
+          first: n, last: n + r.count - 1, dir: r.dir, m2, dropped: r.dropped, checked: r.checked });
         res.area += m2;
         for (const [x, y, w, h] of r.pits) pits.push([n++, +(gx0 + (c.x0 + x * GRID) / GRID).toFixed(2), +(gy0 + (c.y0 + y * GRID) / GRID).toFixed(2), w, h, ai]);
       });
@@ -336,7 +406,7 @@
   function levelData(lay, lid) {
     if (!isDraft(lay)) return lay.levels[lid] || {};
     const f = fitOf(lay), fx = FIXED[lid] || {};
-    return { pits: f ? f.byLevel[lid] || [] : [], keepClear: fx.keepClear || [], blocks: fx.blocks || [],
+    return { pits: f ? f.byLevel[lid] || [] : [], keepClear: [...doorZones(lid, lay.fit), ...measuredClear(lid)], blocks: fx.blocks || [],
       shapes: lay.shapes.filter((s) => s.level === lid) };
   }
   const pitsOn = (lay, lid) => (levelData(lay, lid).pits || []).length;
@@ -486,14 +556,19 @@
         <label>Aisle width <span><input type="number" min="1.5" max="6" step="0.1" data-fit="aisle" value="${d.fit.aisle}" ${ro ? "readonly" : ""}> m</span></label>
         <label>Narrowest beside a column <span><input type="number" min="1" max="6" step="0.1" data-fit="pinch" value="${d.fit.pinch}" ${ro ? "readonly" : ""}> m</span></label>
         <label>Cross aisle after <select data-fit="crossEvery" ${ro ? "disabled" : ""}>${cross}</select></label>
+        <label>Clear in front of doors <span><input type="number" min="0" max="15" step="0.5" data-fit="doorClear" value="${d.fit.doorClear}" ${ro ? "readonly" : ""}> m</span></label>
       </div>
       <div id="fitParts"></div>
       <p class="meta">How it fits: 3 × 3 m pits in single rows or back-to-back pairs, every pit facing an aisle
-        no other pit stands in. Aisles count only inside the pit area, so include them when you draw it. Pits
-        stay off walls, columns, voids, other items' areas, 0.8 m around fire equipment and, on Level -2, the
-        measured door clearances; aisles may pass through those clearances. It tries rows
-        both ways in each separate part of the pit area and keeps the better. It doesn't check that every
-        aisle leads to an exit.</p>`;
+        no other pit stands in. Aisles count only inside the pit area, so include them when you draw it.
+        Cross aisles cut the rows at the same places in every row, so they run straight through; a single
+        row with its back to a wall isn't cut.
+        Pits stay off walls, columns, voids, other items' areas, 0.8 m around fire equipment, and a clear
+        zone at each door: the door's width plus 1 m each side, as deep as the setting above (and at least
+        1 m past the door swing) on both sides of the wall, shown in red on the plan. Aisles may pass through those zones. A pit whose aisle doesn't lead,
+        at the narrowest-aisle width, to a door or an open edge of the pit area is dropped.
+        Doors are read from the swing arcs on the plans; on Level -2 the measured door zones are added.
+        A door drawn without an arc can be missed: assign a Keep clear area in front of it.</p>`;
     updateFitSummary();
     document.title = `${d.name} · Caja Mágica pit layouts`;
   }
@@ -516,7 +591,8 @@
     if (!has) { parts.innerHTML = `<p class="meta">Assign areas to Pits and the fitter will lay out as many pits as fit.</p>`; return; }
     if (!f) { parts.innerHTML = ""; return; }
     const empty = f.parts.filter((p) => !p.count);
-    const rows = f.parts.filter((p) => p.count).map((p) => `<tr><td>${esc(p.name)}<small>${fmt(p.m2)} m² · ${esc(p.dir)}</small></td>
+    const rows = f.parts.filter((p) => p.count).map((p) => `<tr><td>${esc(p.name)}<small>${fmt(p.m2)} m² · ${esc(p.dir)}${
+      p.dropped ? ` · ${p.dropped} dropped, no way out` : ""}${p.checked === false ? " · no door or open edge found, exits not checked" : ""}</small></td>
       <td class="n">${p.count}</td><td class="n">#${p.first}–${p.last}</td></tr>`).join("")
       + (empty.length ? `<tr><td colspan="3" class="meta">${empty.length} more part${empty.length > 1 ? "s" : ""}
         (${fmt(empty.reduce((a, p) => a + p.m2, 0))} m² in all) too small or narrow for a pit</td></tr>` : "");
@@ -588,7 +664,8 @@
     if (li && t.type === "color") { mutate((dd) => { itemOf(dd, li.dataset.id).color = t.value; }, { full: false }); updateBrush(); return; }
     if (t.dataset.fit) {
       const k = t.dataset.fit, v = +t.value;
-      if (!Number.isFinite(v) || v <= 0) { t.value = k === "needed" ? d.needed : d.fit[k]; return; }
+      const zeroOK = k === "crossEvery" || k === "doorClear";
+      if (!Number.isFinite(v) || v < 0 || (v === 0 && !zeroOK)) { t.value = k === "needed" ? d.needed : d.fit[k]; return; }
       mutate((dd) => { if (k === "needed") dd.needed = Math.round(v); else dd.fit[k] = k === "crossEvery" ? Math.round(v) : Math.round(v * 10) / 10; }, { full: false });
       updateFitSummary();
     }
@@ -629,13 +706,13 @@
   const unb64url = (str) => Uint8Array.from(atob(str.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
   function pack(d) {
     const idx = new Map(d.items.map((it, i) => [it.id, i]));
-    return { v: 1, n: d.name, nd: d.needed, f: [d.fit.aisle, d.fit.pinch, d.fit.crossEvery],
+    return { v: 1, r: RULES, n: d.name, nd: d.needed, f: [d.fit.aisle, d.fit.pinch, d.fit.crossEvery, d.fit.doorClear],
       it: d.items.map((it) => [it.id, it.name, it.color]),
       sh: d.shapes.map((s) => [idx.get(s.item), s.level, s.type === "rect" ? 1 : 0, +s.x.toFixed(2), +s.y.toFixed(2),
         ...(s.type === "rect" ? [+s.w.toFixed(2), +s.h.toFixed(2)] : [])]) };
   }
   function unpack(p) {
-    return cleanDraft({ name: p.n, needed: p.nd, fit: { aisle: p.f[0], pinch: p.f[1], crossEvery: p.f[2] },
+    return cleanDraft({ name: p.n, needed: p.nd, rules: p.r, fit: { aisle: p.f[0], pinch: p.f[1], crossEvery: p.f[2], doorClear: p.f[3] },
       items: p.it.map(([id, name, color]) => ({ id, name, color })),
       shapes: p.sh.map(([i, level, rect, x, y, w, h]) => ({ item: (p.it[i] || [])[0], level, type: rect ? "rect" : "room", x, y, w, h })) });
   }
