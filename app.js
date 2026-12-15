@@ -246,6 +246,38 @@
   }
   const measuredClear = (lid) => ((FIXED[lid] || {}).keepClear || []).filter((k) => k.kind !== "door" && k.kind !== "opening");
 
+  // The fitter (fitter.js) runs in a worker where the browser allows one (not from a file:// page), so the
+  // page stays responsive while it works; otherwise it runs here.
+  const FIT_SRC = (document.querySelector('script[src*="fitter.js"]') || {}).src;
+  let worker = null, jobSeq = 0;
+  const pending = new Map();
+  function fitJob(job) {
+    if (worker === null) {
+      try {
+        worker = new Worker(FIT_SRC);
+        worker.onmessage = (e) => {
+          const p = pending.get(e.data.id);
+          if (!p) return;
+          pending.delete(e.data.id);
+          if (e.data.error) p.reject(new Error(e.data.error)); else p.resolve(e.data.result);
+        };
+        worker.onerror = (e) => {
+          if (e.preventDefault) e.preventDefault();
+          worker.terminate(); worker = false;
+          for (const p of pending.values()) { try { p.resolve(CMFit.fitLevel(p.job)); } catch (err) { p.reject(err); } }
+          pending.clear();
+        };
+      } catch (e) { worker = false; }
+    }
+    if (!worker) return Promise.resolve().then(() => CMFit.fitLevel(job));
+    return new Promise((resolve, reject) => {
+      const id = ++jobSeq;
+      pending.set(id, { resolve, reject, job });
+      worker.postMessage({ id, job });
+    });
+  }
+  const shapeOf = (g) => (g.rect ? { rect: g.rect } : { poly: g.poly, bb: g.bb });
+
   async function computeFit(d) {
     const res = { total: 0, byLevel: {}, parts: [], area: 0 };
     let n = 1;
@@ -253,118 +285,22 @@
       const mine = d.shapes.filter((s) => s.item === "pits" && s.level === lv.id).map(geom).filter(Boolean);
       if (!mine.length) continue;
       const ob = await obstacleMask(lv.id);
-      let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
-      for (const g of mine) { bx0 = Math.min(bx0, g.bb[0]); by0 = Math.min(by0, g.bb[1]); bx1 = Math.max(bx1, g.bb[2]); by1 = Math.max(by1, g.bb[3]); }
-      const gx0 = Math.floor(bx0) - 1, gy0 = Math.floor(by0) - 1;
-      const GW = Math.ceil((bx1 - gx0 + 1) * GRID), GH = Math.ceil((by1 - gy0 + 1) * GRID);
-      // paint the shapes onto the 0.1 m grid exactly (a cell belongs to a shape if its centre is inside)
-      const owner = new Uint16Array(GW * GH), other = new Uint8Array(GW * GH), block = new Uint8Array(GW * GH);
-      const doorz = new Uint8Array(GW * GH), hard = new Uint8Array(GW * GH);
-      const paint = (arr, gm, v) => {
-        if (gm.rect) {
-          const [x, y, w, h] = gm.rect;
-          const i0 = Math.max(0, Math.round((x - gx0) * GRID)), i1 = Math.min(GW, Math.round((x + w - gx0) * GRID));
-          const j0 = Math.max(0, Math.round((y - gy0) * GRID)), j1 = Math.min(GH, Math.round((y + h - gy0) * GRID));
-          for (let j = j0; j < j1; j++) arr.fill(v, j * GW + i0, j * GW + Math.max(i0, i1));
-          return;
-        }
-        const P = gm.poly, xs = [];
-        for (let j = 0; j < GH; j++) {
-          const yc = gy0 + (j + 0.5) / GRID;
-          if (yc < gm.bb[1] || yc > gm.bb[3]) continue;
-          xs.length = 0;
-          for (let a = 0, b = P.length - 2; a < P.length; b = a, a += 2) {
-            const y1 = P[b + 1], y2 = P[a + 1];
-            if ((y1 > yc) !== (y2 > yc)) xs.push(P[b] + ((yc - y1) * (P[a] - P[b])) / (y2 - y1));
-          }
-          xs.sort((p, q) => p - q);
-          for (let t = 0; t + 1 < xs.length; t += 2) {
-            const i0 = Math.max(0, Math.ceil((xs[t] - gx0) * GRID - 0.5)), i1 = Math.min(GW, Math.ceil((xs[t + 1] - gx0) * GRID - 0.5));
-            if (i1 > i0) arr.fill(v, j * GW + i0, j * GW + i1);
-          }
-        }
+      const job = {
+        grid: GRID, fit: d.fit, ob, shapes: mine.map(shapeOf),
+        others: d.shapes.filter((s) => s.item !== "pits" && s.level === lv.id).map(geom).filter(Boolean).map(shapeOf),
+        clear: measuredClear(lv.id).map((k) => k.rect),
+        doors: doorZones(lv.id, d.fit).map((z) => z.rect),
+        blocks: ((FIXED[lv.id] || {}).blocks || []).map((b) => b.rect),
       };
-      // which pit shape each cell is in (the later one where they overlap); other items' areas, door zones
-      // and fire-equipment clearances (no pits, aisles allowed); solid blocks (neither)
-      mine.forEach((gm, k) => paint(owner, gm, k + 1));
-      for (const s of d.shapes) if (s.item !== "pits" && s.level === lv.id) { const gm = geom(s); if (gm) paint(other, gm, 1); }
-      for (const k of measuredClear(lv.id)) paint(other, { rect: k.rect }, 1);
-      for (const z of doorZones(lv.id, d.fit)) { paint(other, z, 1); paint(doorz, z, 1); }
-      for (const b of (FIXED[lv.id] || {}).blocks || []) paint(block, { rect: b.rect }, 1);
-      const walk = new Uint8Array(GW * GH), pit = new Uint8Array(GW * GH);
-      const clear = new Uint8Array(GW * GH);
-      for (let j = 0; j < GH; j++) {
-        const oy = ob ? Math.floor((gy0 + (j + 0.5) / GRID - ob.y0) * ob.px) : -1;
-        for (let i = 0; i < GW; i++) {
-          const k = j * GW + i;
-          const ox = ob ? Math.floor((gx0 + (i + 0.5) / GRID - ob.x0) * ob.px) : -1;
-          const o = ob && ox >= 0 && oy >= 0 && ox < ob.w && oy < ob.h ? ob.m[oy * ob.w + ox] : 0;
-          if (o > 192 || block[k]) hard[k] = 1;                            // wall, column, void, solid block
-          else if (o > 64) clear[k] = 1;                                   // kept clear around fire equipment
-        }
-      }
-      for (let k = 0; k < GW * GH; k++) {
-        if (!owner[k] || hard[k]) continue;
-        walk[k] = 1;
-        if (!clear[k] && !other[k]) pit[k] = 1;
-      }
-      // where people get out: in front of a door, or an edge of the area that opens onto more floor
-      // (at least 0.6 m of it, so the gap between a room outline and its wall doesn't count)
-      const exit = new Uint8Array(GW * GH);
-      for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
-        const k = j * GW + i;
-        if (!walk[k]) continue;
-        if (doorz[k]) { exit[k] = 1; continue; }
-        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-          const ni = i + dx, nj = j + dy;
-          if (ni < 0 || nj < 0 || ni >= GW || nj >= GH || owner[nj * GW + ni]) continue;
-          let open = true;
-          for (let t = 1; t <= 6 && open; t++) {
-            const ti = i + dx * t, tj = j + dy * t;
-            if (ti < 0 || tj < 0 || ti >= GW || tj >= GH || hard[tj * GW + ti]) open = false;
-          }
-          if (open) { exit[k] = 1; break; }
-        }
-      }
-      const comps = CMFit.components(walk, GW, GH, 9 * GRID * GRID).sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+      const out = await fitJob(job);
       const pits = [];
       let named = 0;
-      comps.forEach((c) => {
-        const sub = new Uint8Array(c.W * c.H), ex = new Uint8Array(c.W * c.H), own = new Uint16Array(c.W * c.H), owners = new Set();
-        for (let j = 0; j < c.H; j++) for (let i = 0; i < c.W; i++) {
-          const k = j * c.W + i, K = (c.y0 + j) * GW + c.x0 + i;
-          if (!c.free[k]) continue;
-          if (pit[K]) sub[k] = 1;
-          if (exit[K]) ex[k] = 1;
-          own[k] = owner[K];
-          if (owner[K]) owners.add(owner[K]);
-        }
-        let r = CMFit.fit(sub, c.free, c.W, c.H, 1 / GRID, d.fit, ex);
-        if (owners.size > 1) {
-          // where several areas touch, also fit each on its own (each can take its own row direction);
-          // for each, the floor of the areas next to it counts as an open edge
-          const alt = { pits: [], count: 0, dropped: 0, checked: true, dirs: new Set() };
-          for (const o of owners) {
-            const ps = new Uint8Array(c.W * c.H), ws = new Uint8Array(c.W * c.H), xo = new Uint8Array(c.W * c.H);
-            for (let j = 0; j < c.H; j++) for (let i = 0; i < c.W; i++) {
-              const k = j * c.W + i;
-              if (!c.free[k] || own[k] !== o) continue;
-              ws[k] = 1; ps[k] = sub[k]; xo[k] = ex[k];
-              if (!xo[k]) for (const m of [i > 0 ? k - 1 : -1, i < c.W - 1 ? k + 1 : -1, k - c.W, k + c.W]) {
-                if (m >= 0 && m < c.W * c.H && c.free[m] && own[m] !== o) { xo[k] = 1; break; }
-              }
-            }
-            const q = CMFit.fit(ps, ws, c.W, c.H, 1 / GRID, d.fit, xo);
-            alt.pits.push(...q.pits); alt.count += q.count; alt.dropped += q.dropped; alt.checked = alt.checked && q.checked;
-            if (q.count) alt.dirs.add(q.dir);
-          }
-          if (alt.count > r.count) r = { ...alt, dir: alt.dirs.size > 1 ? "each area fitted on its own" : [...alt.dirs][0] || r.dir };
-        }
-        const ai = res.parts.length, m2 = c.cells / (GRID * GRID);
-        res.parts.push({ name: r.count ? `${lv.name} · area ${++named}` : `${lv.name} · small part`, level: lv.id, count: r.count,
-          first: n, last: n + r.count - 1, dir: r.dir, m2, dropped: r.dropped, checked: r.checked });
-        res.area += m2;
-        for (const [x, y, w, h] of r.pits) pits.push([n++, +(gx0 + (c.x0 + x * GRID) / GRID).toFixed(2), +(gy0 + (c.y0 + y * GRID) / GRID).toFixed(2), w, h, ai]);
+      out.parts.forEach((p, pi) => {
+        const ai = res.parts.length;
+        res.parts.push({ name: p.count ? `${lv.name} · area ${++named}` : `${lv.name} · small part`, level: lv.id, count: p.count,
+          first: n, last: n + p.count - 1, dir: p.dir, m2: p.m2, dropped: p.dropped, checked: p.checked });
+        res.area += p.m2;
+        for (const [x, y, w, h, part] of out.pits) if (part === pi) pits.push([n++, x, y, w, h, ai]);
       });
       res.byLevel[lv.id] = pits;
       res.total += pits.length;
@@ -559,16 +495,20 @@
         <label>Clear in front of doors <span><input type="number" min="0" max="15" step="0.5" data-fit="doorClear" value="${d.fit.doorClear}" ${ro ? "readonly" : ""}> m</span></label>
       </div>
       <div id="fitParts"></div>
-      <p class="meta">How it fits: 3 × 3 m pits in single rows or back-to-back pairs, every pit facing an aisle
-        no other pit stands in. Aisles count only inside the pit area, so include them when you draw it.
-        Cross aisles cut the rows at the same places in every row, so they run straight through; a single
-        row with its back to a wall isn't cut.
+      <p class="meta">How it fits: 3 × 3 m pits, every pit facing an aisle no other pit stands in. Aisles count
+        only inside the pit area, so include them when you draw it. Walls first: pits are lined along the walls,
+        backs to the wall, then the middle is filled with single or back-to-back rows. Cross aisles cut the
+        rows at the same places in every row, so they run straight through; pits backed by a wall aren't cut.
         Pits stay off walls, columns, voids, other items' areas, 0.8 m around fire equipment, and a clear
         zone at each door: the door's width plus 1 m each side, as deep as the setting above (and at least
-        1 m past the door swing) on both sides of the wall, shown in red on the plan. Aisles may pass through those zones. A pit whose aisle doesn't lead,
-        at the narrowest-aisle width, to a door or an open edge of the pit area is dropped.
-        Doors are read from the swing arcs on the plans; on Level -2 the measured door zones are added.
-        A door drawn without an arc can be missed: assign a Keep clear area in front of it.</p>`;
+        1 m past the door swing) on both sides of the wall, shown in red on the plan. Aisles may pass
+        through those zones. A pit whose aisle doesn't lead, at the narrowest-aisle width, to a door or an
+        open edge of the pit area is dropped. It tries rows both ways, with and without the walls lined, and
+        an L-shaped area cut at its corner, and keeps the best: pits count 1, pits against a wall 1.5, each
+        separate run of pits −0.5, and pits standing alone in the floor nothing (they're kept, but don't
+        decide the layout). A clicked room is grown up to 0.4 m to reach its walls. Doors are read
+        from the swing arcs on the plans; on Level -2 the measured door zones are added. A door drawn
+        without an arc can be missed: assign a Keep clear area in front of it.</p>`;
     updateFitSummary();
     document.title = `${d.name} · Caja Mágica pit layouts`;
   }
