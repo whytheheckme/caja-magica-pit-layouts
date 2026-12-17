@@ -213,6 +213,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, .panel svg:focu
 .stage.editing.tool-rect .panel svg { cursor: crosshair; }
 .stage.editing.dragging .panel svg { cursor: grabbing; }
 .stage.editing.tool-rect.dragging .panel svg { cursor: crosshair; }
+.stage.editing.tool-hand .panel svg { cursor: grab; }
+.stage.editing.tool-hand.dragging .panel svg { cursor: grabbing; }
 .shp rect, .shp polygon { fill: var(--c); fill-opacity: 0.32; stroke: var(--c); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .shp.pt circle { fill: var(--c); fill-opacity: 0.85; stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; }
 .shp.fld .safe { fill: var(--c); fill-opacity: 0.07; stroke: var(--c); stroke-width: 1.5; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; }

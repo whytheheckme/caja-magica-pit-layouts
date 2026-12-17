@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
 <title>Caja Mágica pit layouts · FGC 2027</title>
-<link rel="stylesheet" href="style.css?v=202612171640">
+<link rel="stylesheet" href="style.css?v=202612171643">
 </head>
 <body>
 <header class="top">
@@ -29,8 +29,9 @@
     <div class="tools" id="tools" hidden>
       <span class="brush" id="brush"></span>
       <div class="seg" role="group" aria-label="Editing tool">
+        <button type="button" data-tool="hand" aria-pressed="false" title="Drag to move the plan; click a pit to see its details. Esc switches to this from any tool.">✋ Move</button>
         <button type="button" data-tool="room" aria-pressed="true" title="Click a room to assign it; click it again to remove it. Drag to move the plan.">Click rooms</button>
-        <button type="button" data-tool="rect" aria-pressed="false" title="Drag to draw a rectangle; click an area to remove it. Two fingers or the arrow keys move the plan.">Rectangle</button>
+        <button type="button" data-tool="rect" aria-pressed="false" title="Drag to draw a rectangle; click an area to remove it. Use Move or Esc to move the plan.">Rectangle</button>
         <button type="button" data-tool="pen" aria-pressed="false" title="Hold and draw round an area; let go to close it. Click an area to remove it.">Pen</button>
         <button type="button" data-tool="point" aria-pressed="false" title="Click to place a stand; click it again to remove it.">Place stand</button>
         <button type="button" data-tool="field" aria-pressed="false" title="Click to place a 7 × 7 m field in a 10 × 10 m safe space; click it again to remove it.">Place field</button>
@@ -58,10 +59,10 @@
 </main>
 <input type="file" id="importFile" accept=".json,application/json" hidden>
 
-<script src="data/levels.js?v=202612171640"></script>
-<script src="data/layouts.js?v=202612171640"></script>
-<script src="data/rooms.js?v=202612171640"></script>
-<script src="fitter.js?v=202612171640"></script>
-<script src="app.js?v=202612171640"></script>
+<script src="data/levels.js?v=202612171643"></script>
+<script src="data/layouts.js?v=202612171643"></script>
+<script src="data/rooms.js?v=202612171643"></script>
+<script src="fitter.js?v=202612171643"></script>
+<script src="app.js?v=202612171643"></script>
 </body>
 </html>

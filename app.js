@@ -556,7 +556,8 @@
       ${ro ? "" : `<p class="meta hint">Pick an item, then use the tools above the plan. Each item goes on as rooms you click
         (or areas you draw), drawn areas (a rectangle, or a freehand shape with the pen), stands placed with a click, or
         fields: a ${FIELD} × ${FIELD} m box in a ${SAFE} × ${SAFE} m safe space. Change it under the item's name. Click an area,
-        stand or field again to remove it; click another item's area to move it to this one.</p>`}
+        stand or field again to remove it; click another item's area to move it to this one. Move (or Esc) goes back to
+        moving the plan.</p>`}
       <ul class="items" id="items">${d.items.map((it) => itemRow(d, it)).join("")}</ul>
       ${ro ? "" : `<p><button type="button" class="btn plain" data-act="additem">Add item</button></p>`}
       <h2>Pit fitter <span class="fitting" id="fitStatus" hidden>fitting…</span></h2>
@@ -712,9 +713,11 @@
     $("#tools").hidden = !on;
     stage.classList.toggle("editing", on);
     // the tools that suit the item being placed
-    const it = on ? itemOf(state.layout, state.active) : null, valid = KIND_TOOLS[kindOf(it)];
+    // Move (the hand) is there for every item: drag moves the plan, a click shows a pit's details
+    const it = on ? itemOf(state.layout, state.active) : null, valid = [...KIND_TOOLS[kindOf(it)], "hand"];
     if (on && !valid.includes(state.tool)) state.tool = valid[0];
-    stage.classList.toggle("tool-rect", on && state.tool !== "room");
+    stage.classList.toggle("tool-rect", on && state.tool !== "room" && state.tool !== "hand");
+    stage.classList.toggle("tool-hand", on && state.tool === "hand");
     document.querySelectorAll("#tools [data-tool]").forEach((b) => {
       b.hidden = on && !valid.includes(b.dataset.tool);
       b.setAttribute("aria-pressed", String(b.dataset.tool === state.tool));
@@ -1114,7 +1117,7 @@
       }
       drawing = null;
       if (moved < 5 && e.type === "pointerup") {
-        if (editable()) editClick(p, ...toLocal(p, ...loc(e)));
+        if (editable() && state.tool !== "hand") editClick(p, ...toLocal(p, ...loc(e)));
         else tap(e, p, loc(e));
       }
     };
@@ -1123,7 +1126,7 @@
     s.addEventListener("pointerleave", (e) => {
       if (e.pointerType === "mouse" && !ptrs.size) { tip.hidden = true; cross(null); clearHover(p); }
     });
-    s.addEventListener("dblclick", (e) => { if (editable()) return; const [x, y] = loc(e); zoomAt(p, x, y, 2); });
+    s.addEventListener("dblclick", (e) => { if (editable() && state.tool !== "hand") return; const [x, y] = loc(e); zoomAt(p, x, y, 2); });
     s.addEventListener("keydown", (e) => {
       const v = state.view, k = e.key, step = 60 / v.s;
       if (k === "+" || k === "=") zoomCentre(1.4);
@@ -1137,6 +1140,13 @@
       e.preventDefault();
     });
   }
+  // Esc drops whatever is being drawn and switches to Move
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !editable()) return;
+    if (e.target.matches && e.target.matches("input, textarea, select")) e.target.blur();   // e.g. still in an item's name after picking it
+    if (drawing) { const p = drawing.p; drawing = null; clearHover(p); }
+    state.tool = "hand"; renderTools();
+  });
   $("#zoomIn").addEventListener("click", () => zoomCentre(1.5));
   $("#zoomOut").addEventListener("click", () => zoomCentre(1 / 1.5));
   $("#zoomFit").addEventListener("click", fit);
@@ -1281,7 +1291,8 @@
   function hover(e, p, [x, y]) {
     if (e.pointerType !== "mouse") return;
     cross(p, x, y);
-    if (editable()) hoverRoom(p, ...toLocal(p, x, y));
+    if (editable() && state.tool !== "hand") hoverRoom(p, ...toLocal(p, x, y));
+    else if (editable()) clearHover(p);
     const g = e.target.closest && e.target.closest(".pit");
     if (g) { showTip(p, x, y, pitText(g)); return; }
     const sh = isDraft(state.layout) && e.target.closest && e.target.closest(".shp");
