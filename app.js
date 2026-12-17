@@ -227,6 +227,26 @@
     return geomCache.get(key);
   }
   const isMark = (s) => s.type === "point" || s.type === "field";
+  // An item's fields are numbered by where they are, not the order they were placed: level by level (in
+  // the order of the level tabs), then row by row from the top, left to right within a row. A field joins
+  // the row above if its centre is within half a safe space (5 m) of that row's first field.
+  const levelOrder = (id) => LEVELS.findIndex((l) => l.id === id);
+  function fieldNumbers(lay) {
+    const out = new Map(), byItem = new Map();
+    for (const s of lay.shapes || []) if (s.type === "field") { if (!byItem.has(s.item)) byItem.set(s.item, []); byItem.get(s.item).push(s); }
+    for (const list of byItem.values()) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => levelOrder(a.level) - levelOrder(b.level) || a.y - b.y);
+      const rows = [];
+      for (const f of list) {
+        const r = rows[rows.length - 1];
+        if (r && r[0].level === f.level && f.y - r[0].y <= SAFE / 2) r.push(f); else rows.push([f]);
+      }
+      let n = 0;
+      for (const r of rows) for (const f of r.sort((a, b) => a.x - b.x)) out.set(f.id, ++n);
+    }
+    return out;
+  }
   function inGeom(g, x, y) {
     if (!g || x < g.bb[0] || x > g.bb[2] || y < g.bb[1] || y > g.bb[3]) return false;
     return g.rect ? true : inPoly(g.poly, x, y);
@@ -513,7 +533,10 @@
   function itemStats(d, it) {
     const mine = d.shapes.filter((s) => s.item === it.id), areas = mine.filter((s) => !isMark(s));
     const area = areas.reduce((a, s) => a + ((geom(s) || {}).area || 0), 0);
-    const lv = [...new Set(mine.map((s) => s.level))].map((l) => levelById(l)?.name.replace("Level ", "L")).join(", ");
+    const used = [...new Set(mine.map((s) => s.level))].sort((a, b) => levelOrder(a) - levelOrder(b));
+    const short = (l) => levelById(l)?.name.replace("Level ", "L");
+    // on more than one level, say how many are on each
+    const lv = used.length > 1 ? used.map((l) => `${short(l)} ×${mine.filter((s) => s.level === l).length}`).join(", ") : used.map(short).join("");
     return { n: mine.length, areas: areas.length, area, stands: mine.filter((s) => s.type === "point").length,
       fields: mine.filter((s) => s.type === "field").length, lv };
   }
@@ -866,8 +889,7 @@
       t.textContent = b.name;
     }
     if (draft) {
-      const nth = new Map();
-      for (const s of lay.shapes) if (s.type === "field") nth.set(s.id, (nth.get(s.item) || 0) + 1), nth.set(s.item, (nth.get(s.item) || 0) + 1);
+      const nth = fieldNumbers(lay);
       for (const s of d.shapes || []) {
         const it = itemOf(lay, s.item), gm = geom(s);
         if (!it || it.hidden || !gm) continue;
@@ -876,7 +898,7 @@
         if (gm.field) {
           svgEl("rect", { class: "safe", x: gm.rect[0], y: gm.rect[1], width: SAFE, height: SAFE }, g);
           svgEl("rect", { class: "box", x: gm.inner[0], y: gm.inner[1], width: FIELD, height: FIELD }, g);
-          if (nth.get(s.item) > 1) name += " " + nth.get(s.id);
+          if (nth.has(s.id)) name += " " + nth.get(s.id);
           tip = `${name} · ${FIELD} × ${FIELD} m, ${SAFE} × ${SAFE} m safe space`;
         } else if (gm.point) {
           svgEl("circle", { cx: gm.cx, cy: gm.cy, r: STAND / 2 }, g);
