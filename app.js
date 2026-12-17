@@ -413,8 +413,10 @@
   function layButton(lay, code) {
     const t = totals(lay), st = status(t), nm = lay.name || "Untitled layout";
     const sub = isDraft(lay) ? (lay.shapes.some((s) => s.item === "pits") ? "" : "No pit areas yet") : lay.subtitle || "";
-    return `<li><button type="button" class="lay${isDraft(lay) ? " draft" : ""}" data-id="${esc(lay.id)}">
-        <span class="code">${esc(code)}</span><span class="nm">${esc(nm)}</span>
+    // a saved draft's pencil is a separate button that renames it
+    const ren = code === "✎";
+    return `<li${ren ? ` class="ren-row"` : ""}>${ren ? `<button type="button" class="ren" data-ren="${esc(lay.id)}" title="Rename" aria-label="Rename ${esc(nm)}">✎</button>` : ""}<button type="button" class="lay${isDraft(lay) ? " draft" : ""}" data-id="${esc(lay.id)}">
+        <span class="code">${ren ? "" : esc(code)}</span><span class="nm">${esc(nm)}</span>
         <span class="tot">${t.total}</span>
         <span class="sub"><span>${esc(sub)}</span><span class="${st.cls}">${t.pending ? "…" : st.text}</span></span>
       </button></li>`;
@@ -436,7 +438,17 @@
       + `<option value="__new">+ New layout</option>`;
     if (state.layout) sel.value = state.layout.id;
   }
+  // open the draft if needed and put the cursor in its name, all selected
+  function startRename(id) {
+    if (!state.layout || state.layout.id !== id) go(id, state.mode);
+    const inp = $("#edName");
+    if (!inp || inp.readOnly) return;
+    inp.focus(); inp.select();
+    inp.scrollIntoView({ block: "nearest" });
+  }
   $("#listSection").addEventListener("click", (e) => {
+    const r = e.target.closest(".ren");
+    if (r) { startRename(r.dataset.ren); return; }
     const b = e.target.closest(".lay");
     if (b) { go(b.dataset.id, state.mode); return; }
     const a = e.target.closest("[data-act]");
@@ -531,7 +543,8 @@
     $("#detail").innerHTML = `
       ${ro ? `<div class="banner">Opened from a share link. <button type="button" class="btn" data-act="keep">Save a copy to edit</button></div>`
         : `<h2>Draft · saved in this browser</h2>`}
-      <input class="ed-name" id="edName" value="${esc(d.name)}" aria-label="Layout name" ${ro ? "readonly" : ""}>
+      <div class="ed-name-row"><input class="ed-name" id="edName" value="${esc(d.name)}" aria-label="Layout name" ${ro ? "readonly" : ""}>
+        ${ro ? "" : `<button type="button" class="ren" data-act="rename" title="Rename" aria-label="Rename this layout">✎</button>`}</div>
       <div class="ed-actions">
         <button type="button" class="btn plain" data-act="share">Copy share link</button>
         <button type="button" class="btn plain" data-act="export">Export file</button>
@@ -634,7 +647,8 @@
     const a = e.target.closest("[data-act]");
     if (!a) return;
     const act = a.dataset.act;
-    if (act === "share") shareLink(d);
+    if (act === "rename") startRename(d.id);
+    else if (act === "share") shareLink(d);
     else if (act === "export") exportFile(d);
     else if (act === "dup") createDraft({ ...JSON.parse(JSON.stringify(d)), id: uid("d"), name: d.name + " (copy)" }, "Duplicated.");
     else if (act === "delete") {

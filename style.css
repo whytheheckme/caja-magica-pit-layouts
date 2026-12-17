@@ -151,6 +151,12 @@ button:focus-visible, select:focus-visible, input:focus-visible, .panel svg:focu
 .side h2.sub-h { margin-top: 16px; }
 .side h2 span, .items-h span { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 6px; }
 .lay.draft .code { font-weight: 400; font-size: 15px; color: var(--grey); }
+.ren-row { position: relative; }
+.ren { width: 28px; height: 28px; border: 1px solid transparent; background: none; color: var(--grey); cursor: pointer; font-size: 16px; line-height: 1; padding: 0; display: grid; place-items: center; }
+.ren:hover, .ren:focus-visible { color: var(--ink); border-color: var(--line); background: #fff; }
+.ren-row .ren { position: absolute; left: 6px; top: 5px; z-index: 1; }
+.ed-name-row { display: flex; align-items: center; gap: 6px; }
+.ed-name-row .ed-name { flex: 1; min-width: 0; }
 .list-actions { display: flex; gap: 6px; margin: 10px 0 4px; }
 .btn { padding: 6px 12px; border: 1px solid var(--ink); background: var(--ink); color: #fff; cursor: pointer; font-size: 13px; }
 .btn.plain, button.plain { background: #fff; color: var(--ink); }
